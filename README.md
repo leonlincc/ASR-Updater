@@ -14,13 +14,16 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 
 全程只写 `.azs\staging`，不碰 `UserData`、`WTF`、`Interface`，也不改游戏本体文件。最终文件哈希由启动器自己校验。
 
+## 下载
+到 [Releases](https://github.com/leonlincc/ASR-Updater/releases/latest) 下载 `ASR更新加速器.exe`（Windows 64 位单文件），双击即可运行。
+
 ## 用法
 
 1. 完全关闭 `AzerothSurvivorsLauncher.exe`
 2. 双击 `ASR更新加速器.exe`
 3. 等它跑完，按回车会自动打开启动器，点更新即可（通常几十秒装完）
 
-`zstd.exe` 必须和 `ASR更新加速器.exe` 放在同一目录。
+单文件 exe 已内置 zstd，下载后直接双击运行，不需要额外文件。
 
 ## 参数
 
@@ -68,13 +71,16 @@ The official launcher downloads updates through a single connection, one file at
 
 Only `.azs\staging` is written. `UserData`, `WTF`, `Interface` and game files are never touched. Final hash verification is left to the launcher.
 
+## Download
+Grab `ASR更新加速器.exe` (Windows x64, single file) from [Releases](https://github.com/leonlincc/ASR-Updater/releases/latest) and run it.
+
 ## Usage
 
 1. Close `AzerothSurvivorsLauncher.exe`
 2. Run `ASR更新加速器.exe`
 3. When it finishes, press Enter to launch the launcher and start the update
 
-`zstd.exe` must sit next to the executable.
+The single-file executable bundles zstd; no extra files are needed.
 
 ## Options
 
@@ -98,3 +104,6 @@ Only `.azs\staging` is written. `UserData`, `WTF`, `Interface` and game files ar
 ## License
 
 MIT. Unofficial tool. It only prefetches official update content and redistributes no game files.
+
+
+

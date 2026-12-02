@@ -50,9 +50,14 @@ def find_game(explicit):
 
 def find_zstd():
     here = app_dir()
-    for cand in (os.path.join(here, "zstd.exe"),
-                 os.path.join(here, "tools", "zstd.exe"),
-                 shutil.which("zstd")):
+    bundled = getattr(sys, "_MEIPASS", None)
+    cands = []
+    if bundled:
+        cands.append(os.path.join(bundled, "zstd.exe"))
+    cands.extend((os.path.join(here, "zstd.exe"),
+                  os.path.join(here, "tools", "zstd.exe"),
+                  shutil.which("zstd")))
+    for cand in cands:
         if cand and os.path.exists(cand):
             return cand
     return None
