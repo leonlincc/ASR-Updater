@@ -14,6 +14,24 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 
 全程只写 `.azs\staging`，不碰 `UserData`、`WTF`、`Interface`，也不改游戏本体文件。最终文件哈希由启动器自己校验。
 
+## 下载进度
+
+下载时屏幕底部有一块实时刷新的区域：
+
+```
+待下载文件 5/17   总速度 6.42 MB/s   剩余 1.85G   预计 4:48
+  Data/patch-1.MPQ                        100.0%   0.00 MB/s  53.5M/53.5M
+  Data/patch-F.MPQ                         55.0%   0.80 MB/s  24.2M/44.1M
+  amd_fidelityfx_framegeneration_vk.dll    62.0%   1.20 MB/s  21.8M/35.1M
+在跑 3 个文件  ·  队列 12  ·  失败 0
+```
+
+- 首行：已完成/待下载总数、总速度、剩余大小、预计剩余时间
+- 每行一个文件：名称、百分比、该文件当前速度、已下/总大小
+- 在跑的最多显示 10 个（按剩余量排），最近完成的保留 4 个标 100%
+- 待下载清单：50 个以内全部打印；超过 50 个列最大的 20 个，完整清单写入 `待下载清单.txt`
+- 通过管道或 `--pipe` 运行时自动退回逐条日志
+
 ## 下载
 到 [Releases](https://github.com/leonlincc/ASR-Updater/releases/latest) 下载 `ASR更新加速器.exe`（Windows 64 位单文件），双击即可运行。
 
@@ -23,7 +41,7 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 2. 双击 `ASR更新加速器.exe`
 3. 等它跑完，按回车会自动打开启动器，点更新即可（通常几十秒装完）
 
-单文件 exe 已内置 zstd，下载后直接双击运行，不需要额外文件。
+解码器内置在程序里（zstandard），单个 exe 直接运行，不再需要 zstd.exe。
 
 ## 参数
 
@@ -48,6 +66,7 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 - 本机实测长期只有 `dl.azreborn.com` 可用；`dl1`–`dl3` 会解析但常返回 530 或连接被重置，工具会跳过它们，等它们恢复后自动启用
 - 速度上限取决于本地到 Cloudflare 的线路，实测 8–9 MB/s 已是并发上限附近
 - 下载中断后重跑即可，已完成的文件不会重复下载
+- 线路抖动时重试 4 次、退避 2/4/8 秒；分段下载失败会自动回落到整文件单流下载
 
 ## 许可
 
@@ -71,6 +90,20 @@ The official launcher downloads updates through a single connection, one file at
 
 Only `.azs\staging` is written. `UserData`, `WTF`, `Interface` and game files are never touched. Final hash verification is left to the launcher.
 
+## Progress display
+
+A live block is redrawn at the bottom of the console while downloading:
+
+```
+待下载文件 5/17   总速度 6.42 MB/s   剩余 1.85G   预计 4:48
+  Data/patch-1.MPQ                        100.0%   0.00 MB/s  53.5M/53.5M
+  Data/patch-F.MPQ                         55.0%   0.80 MB/s  24.2M/44.1M
+  amd_fidelityfx_framegeneration_vk.dll    62.0%   1.20 MB/s  21.8M/35.1M
+在跑 3 个文件  ·  队列 12  ·  失败 0
+```
+
+The header shows completed/total files, aggregate speed, remaining size and ETA. Each row shows file name, percent, per-file speed and downloaded/total size. Up to 10 in-flight files plus the 4 most recent completions are shown. The pending list is printed in full up to 50 files; beyond that the 20 largest are printed and the full list is written to `待下载清单.txt`. When output is piped or `--pipe` is used, plain log lines are printed instead.
+
 ## Download
 Grab `ASR更新加速器.exe` (Windows x64, single file) from [Releases](https://github.com/leonlincc/ASR-Updater/releases/latest) and run it.
 
@@ -80,7 +113,7 @@ Grab `ASR更新加速器.exe` (Windows x64, single file) from [Releases](https:/
 2. Run `ASR更新加速器.exe`
 3. When it finishes, press Enter to launch the launcher and start the update
 
-The single-file executable bundles zstd; no extra files are needed.
+The decoder (zstandard) is built in; no external zstd.exe is needed.
 
 ## Options
 
@@ -100,10 +133,12 @@ The single-file executable bundles zstd; no extra files are needed.
 - On this machine only `dl.azreborn.com` has been usable; `dl1`–`dl3` resolve but often answer 530 or drop the connection, so they are skipped until they recover
 - Throughput is bounded by the route to Cloudflare; 8–9 MB/s is close to the practical ceiling here
 - Re-running after an interruption resumes without re-downloading completed objects
+- Four retries with 2/4/8s backoff; a failed ranged download falls back to a single-stream fetch
 
 ## License
 
 MIT. Unofficial tool. It only prefetches official update content and redistributes no game files.
+
 
 
 

@@ -10,7 +10,7 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
 HOSTS = [
@@ -25,11 +25,175 @@ MAX_WORKERS = 24
 PRINT_LOCK = threading.Lock()
 SEM = threading.Semaphore(16)
 COUNTER = {"bytes": 0, "files": 0, "total": 0, "len": 0, "start": time.time()}
+ERRORS = {"last": ""}
+TRACK = {"lock": threading.Lock(), "items": {}, "height": 0, "fail": 0}
+BLOCK = {"height": 0}
+INTERACTIVE = False
 
 
 def say(text):
     with PRINT_LOCK:
         print(text, flush=True)
+
+
+def human(count):
+    if count >= 1024 * 1024 * 1024:
+        return "%.2fG" % (count / 1073741824.0)
+    if count >= 1024 * 1024:
+        return "%.1fM" % (count / 1048576.0)
+    if count >= 1024:
+        return "%.0fK" % (count / 1024.0)
+    return "%dB" % count
+
+
+def fmt_eta(seconds):
+    if seconds <= 0:
+        return "预计 --:--"
+    if seconds > 3600:
+        return "预计 %d:%02d:%02d" % (seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+    return "预计 %d:%02d" % (seconds // 60, seconds % 60)
+
+
+def track_bump(digest, count):
+    with TRACK["lock"]:
+        item = TRACK["items"].get(digest)
+        if item is not None:
+            item["done"] += count
+
+
+def track_error(digest, text):
+    with TRACK["lock"]:
+        item = TRACK["items"].get(digest)
+        if item is not None:
+            item["error"] = text
+
+
+def track_state(digest, state):
+    with TRACK["lock"]:
+        item = TRACK["items"].get(digest)
+        if item is not None:
+            item["state"] = state
+            if state == "done":
+                item["done"] = item["size"]
+                item["finish"] = time.time()
+
+
+def ansi_on():
+    try:
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        handle = kernel.GetStdHandle(-11)
+        mode = ctypes.c_uint()
+        kernel.GetConsoleMode(handle, ctypes.byref(mode))
+        kernel.SetConsoleMode(handle, mode.value | 0x0004)
+        return True
+    except Exception:
+        return False
+
+
+def render_progress():
+    rows, header, footer = [], "", ""
+    with TRACK["lock"]:
+        items = list(TRACK["items"].values())
+        now = time.time()
+        for item in items:
+            span = now - item["last"]
+            if span >= 0.3:
+                item["rate"] = (item["done"] - item["last_done"]) / span
+                item["last_done"] = item["done"]
+                item["last"] = now
+    done_items = [x for x in items if x["state"] == "done"]
+    run_items = [x for x in items if x["state"] == "run"]
+    fail_items = [x for x in items if x["state"] == "fail"]
+    done_bytes = sum(x["done"] for x in items)
+    total_bytes = sum(x["size"] for x in items)
+    speed = sum(x["rate"] for x in run_items)
+    queue = len(items) - len(done_items) - len(run_items) - len(fail_items)
+    header = "待下载文件 %d/%d   总速度 %.2f MB/s   剩余 %s   %s" % (
+        len(done_items), len(items), speed / 1048576,
+        human(max(total_bytes - done_bytes, 0)),
+        fmt_eta((total_bytes - done_bytes) / speed if speed > 0.3 else 0))
+    cols = max(90, shutil.get_terminal_size((110, 30)).columns)
+    for item in sorted(run_items, key=lambda x: -(x["size"] - x["done"]))[:10]:
+        rows.append(item_row(item, cols))
+    for item in sorted(done_items, key=lambda x: -x.get("finish", 0))[:4]:
+        rows.append(item_row(item, cols))
+    footer = "在跑 %d 个文件  ·  队列 %d  ·  失败 %d" % (len(run_items), queue, len(fail_items))
+    block = [header] + rows + [footer]
+    with PRINT_LOCK:
+        out = sys.stdout
+        if BLOCK["height"]:
+            out.write("\x1b[%dA" % BLOCK["height"])
+        for line in block:
+            out.write("\x1b[2K" + line[:cols] + "\n")
+        if BLOCK["height"] > len(block):
+            out.write("\x1b[J")
+        out.flush()
+        BLOCK["height"] = len(block)
+
+
+def item_row(item, cols):
+    name = item["path"]
+    keep = max(cols - 42, 24)
+    if len(name) > keep:
+        name = "..." + name[len(name) - keep + 3:]
+    pct = 100.0 if item["state"] == "done" else min(99.0, item["done"] * 100.0 / max(item["size"], 1))
+    return "  %-*s %6.1f%%  %6.2f MB/s  %s/%s" % (
+        keep, name, pct, item["rate"] / 1048576, human(item["done"]), human(item["size"]))
+
+
+def start_progress(stop):
+    def loop():
+        while not stop.is_set():
+            try:
+                render_progress()
+            except Exception:
+                return
+            stop.wait(0.5)
+    thread = threading.Thread(target=loop, daemon=True)
+    thread.start()
+    return thread
+
+
+def clear_progress():
+    with PRINT_LOCK:
+        if BLOCK["height"]:
+            sys.stdout.write("\x1b[%dA\x1b[J" % BLOCK["height"])
+            sys.stdout.flush()
+            BLOCK["height"] = 0
+
+
+def prepare_track(need):
+    with TRACK["lock"]:
+        TRACK["items"] = {}
+        for item in need:
+            TRACK["items"][item["hash"]] = {
+                "path": item["path"], "size": item["size"], "done": 0,
+                "state": "queue", "last": time.time(), "last_done": 0,
+                "rate": 0.0, "finish": 0.0, "error": "",
+            }
+
+
+def show_pending(need):
+    total = sum(item["size"] for item in need)
+    if len(need) <= 50:
+        say("待下载清单（%d 个，共 %s）：" % (len(need), human(total)))
+        for item in need:
+            say("  %9s  %s" % (human(item["size"]), item["path"]))
+        return
+    say("待下载清单：%d 个，共 %s，下面只列最大的 20 个，完整清单写入 待下载清单.txt" % (
+        len(need), human(total)))
+    for item in sorted(need, key=lambda x: -x["size"])[:20]:
+        say("  %9s  %s" % (human(item["size"]), item["path"]))
+    path = os.path.join(app_dir(), "待下载清单.txt")
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            for item in sorted(need, key=lambda x: -x["size"]):
+                handle.write("%12d  %s\n" % (item["size"], item["path"]))
+        say("完整清单：%s" % path)
+    except Exception as error:
+        say("清单写入失败：%s" % error)
+
 
 
 def app_dir():
@@ -71,8 +235,9 @@ def launcher_running():
         return False
 
 
-def get(url, dest, rng=None, retries=3, timeout=90):
+def get(url, dest, rng=None, retries=3, timeout=90, on_read=None):
     for attempt in range(retries):
+        written = 0
         try:
             headers = {"User-Agent": UA}
             if rng:
@@ -86,12 +251,17 @@ def get(url, dest, rng=None, retries=3, timeout=90):
                         if not block:
                             break
                         out.write(block)
+                        written += len(block)
+                        if on_read:
+                            on_read(len(block))
             finally:
                 SEM.release()
             if rng and os.path.getsize(dest) != rng[1] - rng[0] + 1:
                 raise IOError("range short")
             return True
         except Exception:
+            if on_read and written:
+                on_read(-written)
             if attempt == retries - 1:
                 return False
             time.sleep(1 + attempt)
@@ -199,11 +369,18 @@ def split_ranges(total, parts):
     return spans
 
 
-def fetch_entry(entry, hosts, width, tmpdir):
+def fetch_entry(entry, hosts, width, tmpdir, on_read=None):
     digest = entry["hash"]
     tail = "objects/%s/%s" % (digest[:2], digest)
     urls = ["%s/%s" % (host, tail) for host in hosts]
     compressed = os.path.join(tmpdir, digest + ".zst")
+    counted = [0]
+
+    def sink(count):
+        counted[0] += count
+        if on_read:
+            on_read(count)
+
     total = 0
     for url in urls:
         total = object_length(url)
@@ -217,21 +394,28 @@ def fetch_entry(entry, hosts, width, tmpdir):
             dest = os.path.join(tmpdir, "%s.%03d" % (digest, index))
             parts.append((urls[index % len(urls)], dest, span))
         with ThreadPoolExecutor(max_workers=len(parts)) as pool:
-            jobs = [pool.submit(get, url, dest, span, 3, 120) for url, dest, span in parts]
+            jobs = [pool.submit(get, url, dest, span, 4, 120, sink) for url, dest, span in parts]
             done = all(job.result() for job in jobs)
-        if not done:
-            return False
-        with open(compressed, "wb") as out:
-            for _, src, _ in parts:
-                with open(src, "rb") as part:
-                    shutil.copyfileobj(part, out, 1048576)
-                try:
-                    os.remove(src)
-                except OSError:
-                    pass
-        return os.path.getsize(compressed) == total
+        if done:
+            with open(compressed, "wb") as out:
+                for _, src, _ in parts:
+                    with open(src, "rb") as part:
+                        shutil.copyfileobj(part, out, 1048576)
+                    try:
+                        os.remove(src)
+                    except OSError:
+                        pass
+            if os.path.getsize(compressed) == total:
+                return True
+        for _, src, _ in parts:
+            try:
+                os.remove(src)
+            except OSError:
+                pass
+        if counted[0]:
+            sink(-counted[0])
     for url in urls:
-        if get(url, compressed, None, 3, 120):
+        if get(url, compressed, None, 4, 120, sink):
             return True
     return False
 
@@ -251,26 +435,36 @@ def worker(zstd, staging, tmpdir, entry, hosts, width):
     size = entry["size"]
     dest = os.path.join(staging, digest)
     if os.path.exists(dest) and os.path.getsize(dest) == size:
+        track_state(digest, "done")
         COUNTER["bytes"] += size
         COUNTER["files"] += 1
         return "skip"
     compressed = os.path.join(tmpdir, digest + ".zst")
     raw = os.path.join(tmpdir, digest + ".raw")
+    track_state(digest, "run")
     try:
-        if not fetch_entry(entry, hosts, width, tmpdir):
-            say("  下载失败 %s" % entry["path"])
+        if not fetch_entry(entry, hosts, width, tmpdir, lambda n: track_bump(digest, n)):
+            track_state(digest, "fail")
+            track_error(digest, ERRORS["last"])
+            if not INTERACTIVE:
+                say("  下载失败 %s  (%s)" % (entry["path"], ERRORS["last"]))
             return "fail"
         if not decode(zstd, compressed, raw, size):
-            say("  解压校验失败 %s" % entry["path"])
+            track_state(digest, "fail")
+            track_error(digest, "解压或大小校验失败")
+            if not INTERACTIVE:
+                say("  解压校验失败 %s" % entry["path"])
             return "fail"
         os.replace(raw, dest)
+        track_state(digest, "done")
         COUNTER["bytes"] += size
         COUNTER["files"] += 1
-        span = time.time() - COUNTER["start"]
-        rate = COUNTER["bytes"] / 1048576 / max(span, 1)
-        pct = COUNTER["bytes"] * 100 / max(COUNTER["total"], 1)
-        say("  [%3d/%3d] %5.1f%%  %5.2fMB/s  %s" % (
-            COUNTER["files"], COUNTER["len"], pct, rate, entry["path"][:50]))
+        if not INTERACTIVE:
+            span = time.time() - COUNTER["start"]
+            rate = COUNTER["bytes"] / 1048576 / max(span, 1)
+            pct = COUNTER["bytes"] * 100 / max(COUNTER["total"], 1)
+            say("  [%3d/%3d] %5.1f%%  %5.2fMB/s  %s" % (
+                COUNTER["files"], COUNTER["len"], pct, rate, entry["path"][:50]))
         return "ok"
     finally:
         for path in (compressed, raw):
@@ -341,7 +535,7 @@ def pause(code):
 
 
 def main():
-    global SEM
+    global SEM, INTERACTIVE
     parser = argparse.ArgumentParser()
     parser.add_argument("--game", default=None)
     parser.add_argument("--host", default=None)
@@ -458,8 +652,13 @@ def main():
     COUNTER["start"] = time.time()
 
     need.sort(key=lambda x: -x["size"])
-
-    need.sort(key=lambda x: -x["size"])
+    prepare_track(need)
+    INTERACTIVE = sys.stdout.isatty() and not args.pipe
+    if INTERACTIVE:
+        ansi_on()
+    show_pending(need)
+    stop = threading.Event()
+    spinner = start_progress(stop) if INTERACTIVE else None
     tmpdir = tempfile.mkdtemp(prefix="asr-stage-")
     failed = []
     with ThreadPoolExecutor(max_workers=wide) as pool_exec:
@@ -468,6 +667,10 @@ def main():
         for future in as_completed(futures):
             if future.result() == "fail":
                 failed.append(futures[future]["path"])
+    stop.set()
+    if spinner:
+        spinner.join(timeout=1.0)
+        clear_progress()
 
     elapsed = time.time() - COUNTER["start"]
     say("")
@@ -476,6 +679,12 @@ def main():
         COUNTER["bytes"] / 1048576 / max(elapsed, 1)))
     if failed:
         say("失败 %d 个，启动器会自动补：%s" % (len(failed), ", ".join(failed[:5])))
+        with TRACK["lock"]:
+            reasons = sorted({x.get("error", "") for x in TRACK["items"].values()
+                              if x["state"] == "fail" and x.get("error")})
+        if reasons:
+            say("失败原因：%s" % " / ".join(reasons[:3]))
+        say("网络不稳时重跑一次即可继续补，已完成的不会重下。")
     shutil.rmtree(tmpdir, ignore_errors=True)
     return done(game, args)
 
@@ -487,3 +696,11 @@ if __name__ == "__main__":
         say("")
         say("已中断，已下好的部分保留在 staging 里。")
         sys.exit(130)
+
+
+
+
+
+
+
+
