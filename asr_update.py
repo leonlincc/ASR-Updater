@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -20,7 +21,7 @@ try:
 except Exception:
     _blake3 = None
 
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
 HOSTS = [
@@ -43,11 +44,35 @@ TRACK = {"lock": threading.Lock(), "items": {}, "height": 0, "fail": 0,
 BLOCK = {"height": 0}
 INTERACTIVE = False
 HASH = {"cache": {}}
+HOST_HEALTH = {}
 
 
 def say(text):
     with PRINT_LOCK:
         print(text, flush=True)
+
+
+def host_key(url):
+    for host in HOSTS:
+        if url.startswith(host):
+            return host
+    return url.split("/update/")[0]
+
+
+def note_host(url, ok):
+    key = host_key(url)
+    with TRACK["lock"]:
+        cell = HOST_HEALTH.setdefault(key, {"ok": 0, "bad": 0})
+        if ok:
+            cell["ok"] += 1
+            cell["bad"] = 0
+        else:
+            cell["bad"] += 1
+
+
+def best_url(pool):
+    with TRACK["lock"]:
+        return min(pool, key=lambda url: HOST_HEALTH.get(host_key(url), {"bad": 0})["bad"])
 
 
 def digest_of(path, size):
@@ -181,6 +206,15 @@ def render_progress():
     footer = "在跑 %d 个文件  ·  校验中 %d  ·  队列 %d  ·  失败 %d" % (
         len(run_items), len(post_items), queue, len(fail_items))
     block = [header] + rows + [footer]
+    if fail_items:
+        counts = {}
+        for item in fail_items:
+            key = (item.get("error") or "未知原因").strip()
+            if len(key) > 46:
+                key = key[:46] + "…"
+            counts[key] = counts.get(key, 0) + 1
+        top = sorted(counts.items(), key=lambda pair: -pair[1])[:2]
+        block.append("  失败原因: " + " · ".join("%s ×%d" % (text, count) for text, count in top))
     with PRINT_LOCK:
         out = sys.stdout
         if BLOCK["height"]:
@@ -302,17 +336,21 @@ def launcher_running():
         return False
 
 
-def get(url, dest, rng=None, retries=3, timeout=90, on_read=None):
+def get(url, dest, rng=None, retries=3, timeout=90, on_read=None, pool=None):
     for attempt in range(retries):
         written = 0
+        target = best_url(pool) if pool else url
         try:
             headers = {"User-Agent": UA}
             if rng:
                 headers["Range"] = "bytes=%d-%d" % (rng[0], rng[1])
-            req = urllib.request.Request(url, headers=headers)
+            req = urllib.request.Request(target, headers=headers)
             SEM.acquire()
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as out:
+                    code = resp.status
+                    if rng and code != 206:
+                        raise IOError("源不支持分段，返回 %d" % code)
                     while True:
                         block = resp.read(262144)
                         if not block:
@@ -324,14 +362,17 @@ def get(url, dest, rng=None, retries=3, timeout=90, on_read=None):
             finally:
                 SEM.release()
             if rng and os.path.getsize(dest) != rng[1] - rng[0] + 1:
-                raise IOError("range short")
+                raise IOError("分段长度不符，收到 %d 字节" % os.path.getsize(dest))
+            note_host(target, True)
             return True
-        except Exception:
+        except Exception as error:
+            note_host(target, False)
+            ERRORS["last"] = "%s: %s" % (type(error).__name__, error)
             if on_read and written:
                 on_read(-written)
             if attempt == retries - 1:
                 return False
-            time.sleep(1 + attempt)
+            time.sleep(min(1 + attempt + random.random(), 6.0))
     return False
 
 
@@ -514,7 +555,7 @@ def split_ranges(total, parts):
     return spans
 
 
-def fetch_entry(entry, hosts, width, tmpdir, on_read=None):
+def fetch_entry(entry, hosts, width, tmpdir, on_read=None, single=False):
     digest = entry["hash"]
     tail = "objects/%s/%s" % (digest[:2], digest)
     urls = ["%s/%s" % (host, tail) for host in hosts]
@@ -527,19 +568,22 @@ def fetch_entry(entry, hosts, width, tmpdir, on_read=None):
             on_read(count)
 
     total = 0
-    for url in urls:
-        total = object_length(url)
-        if total:
-            break
+    if not single:
+        for url in urls:
+            total = object_length(url)
+            if total:
+                break
     if total >= SEG_MIN:
         pieces = int(total / SEG_PIECE) + (1 if total % SEG_PIECE else 0)
         spans = split_ranges(total, max(2, min(width, pieces, 16)))
         parts = []
         for index, span in enumerate(spans):
             dest = os.path.join(tmpdir, "%s.%03d" % (digest, index))
-            parts.append((urls[index % len(urls)], dest, span))
-        with ThreadPoolExecutor(max_workers=len(parts)) as pool:
-            jobs = [pool.submit(get, url, dest, span, 4, 120, sink) for url, dest, span in parts]
+            pool = [urls[(index + offset) % len(urls)] for offset in range(len(urls))]
+            parts.append((pool, dest, span))
+        with ThreadPoolExecutor(max_workers=len(parts)) as pool_exec:
+            jobs = [pool_exec.submit(get, pool[0], dest, span, 6, 120, sink, pool)
+                    for pool, dest, span in parts]
             done = all(job.result() for job in jobs)
         if done:
             with open(compressed, "wb") as out:
@@ -559,30 +603,49 @@ def fetch_entry(entry, hosts, width, tmpdir, on_read=None):
                 pass
         if counted[0]:
             sink(-counted[0])
-    for url in urls:
-        if get(url, compressed, None, 4, 120, sink):
-            return True
+    if get(urls[0], compressed, None, 6, 120, sink, pool=urls):
+        return True
     return False
 
 
 def decode(zstd, compressed, raw, size):
+    try:
+        with open(compressed, "rb") as probe:
+            head = probe.read(16)
+    except OSError:
+        head = b""
+    if head[:9].lower().startswith(b"<!doctype") or head[:5].lower().startswith(b"<html"):
+        ERRORS["last"] = "源返回的是网页而不是文件（多半被限流）"
+        return False
+    if head[:4] != b"\x28\xb5\x2f\xfd":
+        ERRORS["last"] = "数据不是 zstd 流，开头是 %s" % head[:6].hex()
+        return False
     if zstandard is not None:
         try:
             with open(compressed, "rb") as src, open(raw, "wb") as out:
                 zstandard.ZstdDecompressor().copy_stream(src, out)
-            if os.path.getsize(raw) == size:
+            got = os.path.getsize(raw)
+            if got == size:
                 return True
-        except Exception:
-            pass
+            ERRORS["last"] = "解压后 %d 字节，清单写的 %d" % (got, size)
+        except Exception as error:
+            ERRORS["last"] = "zstd 解压失败：%s" % error
     if not zstd:
         return False
-    check = subprocess.run([zstd, "-t", compressed], capture_output=True)
+    check = subprocess.run([zstd, "-t", compressed], capture_output=True, timeout=300)
     if check.returncode != 0:
+        ERRORS["last"] = "zstd 校验不通过"
         return False
-    result = subprocess.run([zstd, "-d", "-q", "-f", "-o", raw, compressed], capture_output=True)
+    result = subprocess.run([zstd, "-d", "-q", "-f", "-o", raw, compressed],
+                            capture_output=True, timeout=600)
     if result.returncode != 0:
+        ERRORS["last"] = "zstd 解压返回 %d" % result.returncode
         return False
-    return os.path.getsize(raw) == size
+    got = os.path.getsize(raw)
+    if got != size:
+        ERRORS["last"] = "解压后 %d 字节，清单写的 %d" % (got, size)
+        return False
+    return True
 
 
 def replace_into(raw, dest):
@@ -646,7 +709,48 @@ def drop_instance(lock):
         pass
 
 
-def worker(zstd, staging, tmpdir, entry, hosts, width):
+def preflight(need, hosts, sample=12, timeout=3):
+    picks = random.sample(need, min(sample, len(need)))
+    host = hosts[0]
+
+    def one(entry):
+        url = "%s/objects/%s/%s" % (host, entry["hash"][:2], entry["hash"])
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Range": "bytes=0-0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status in (200, 206)
+        except Exception:
+            return False
+
+    with ThreadPoolExecutor(max_workers=min(8, len(picks))) as pool:
+        results = list(pool.map(one, picks))
+    bad = [entry for entry, ok in zip(picks, results) if not ok]
+    return bad, len(picks)
+
+
+def retry_failed(zstd, staging, tmpdir, entries, hosts, budget=300.0):
+    still = []
+    began = time.time()
+    for index, entry in enumerate(entries):
+        digest = entry["hash"]
+        if time.time() - began > budget:
+            still.extend(entries[index:])
+            break
+        with TRACK["lock"]:
+            item = TRACK["items"].get(digest)
+            if item is not None:
+                item["state"] = "queue"
+                item["done"] = 0
+                item["rate"] = 0.0
+                item["error"] = ""
+        if not INTERACTIVE:
+            say("  补下 %d/%d  %s" % (index + 1, len(entries), entry["path"]))
+        if worker(zstd, staging, tmpdir, entry, hosts, 1, True) == "fail":
+            still.append(entry)
+    return still
+
+
+def worker(zstd, staging, tmpdir, entry, hosts, width, single=False):
     digest = entry["hash"]
     size = entry["size"]
     dest = os.path.join(staging, digest)
@@ -659,7 +763,7 @@ def worker(zstd, staging, tmpdir, entry, hosts, width):
     raw = os.path.join(tmpdir, digest + ".raw")
     track_state(digest, "run")
     try:
-        if not fetch_entry(entry, hosts, width, tmpdir, lambda n: track_bump(digest, n)):
+        if not fetch_entry(entry, hosts, width, tmpdir, lambda n: track_bump(digest, n), single):
             track_state(digest, "fail")
             track_error(digest, ERRORS["last"])
             if not INTERACTIVE:
@@ -668,9 +772,16 @@ def worker(zstd, staging, tmpdir, entry, hosts, width):
         track_state(digest, "post")
         if not decode(zstd, compressed, raw, size):
             track_state(digest, "fail")
-            track_error(digest, "解压或大小校验失败")
+            track_error(digest, ERRORS["last"])
             if not INTERACTIVE:
-                say("  解压校验失败 %s" % entry["path"])
+                say("  解压校验失败 %s  (%s)" % (entry["path"], ERRORS["last"]))
+            return "fail"
+        got = digest_of(raw, size)
+        if got is not None and got != digest:
+            track_state(digest, "fail")
+            track_error(digest, "内容哈希与清单不符")
+            if not INTERACTIVE:
+                say("  内容不符 %s" % entry["path"])
             return "fail"
         ok, why = replace_into(raw, dest)
         if not ok:
@@ -807,6 +918,13 @@ def main():
 
     staging = os.path.join(game, ".azs", "staging")
     os.makedirs(staging, exist_ok=True)
+    for name in os.listdir(staging):
+        if not name.endswith(".part"):
+            continue
+        try:
+            os.remove(os.path.join(staging, name))
+        except OSError:
+            pass
 
     lock, free = take_instance(os.path.join(game, ".azs"))
     if not free:
@@ -883,8 +1001,8 @@ def main():
     COUNTER["len"] = len(need)
     say("")
     say("线上版本 %s  共 %d 个文件" % (manifest["version"], len(manifest["files"])))
-    say("已就位 %d 个，已预下载 %d 个，待下载 %d 个（%.0f MB）" % (
-        have, staged, len(need), total / 1048576))
+    say("已就位 %d 个，已预下载 %d 个，待下载 %d 个（%s）" % (
+        have, staged, len(need), human(total)))
 
     if not need:
         say("已经是最新版本，直接开启动器就行。")
@@ -957,16 +1075,34 @@ def main():
     if INTERACTIVE:
         ansi_on()
     show_pending(need)
+    bad, total = preflight(need, hosts_ok)
+    if bad:
+        say("预检：抽查 %d 个对象，%d 个现在取不到" % (total, len(bad)))
+        for entry in bad[:3]:
+            say("  %s" % entry["path"])
+        if len(bad) * 2 >= total:
+            say("  服务端这阵子多半在发布或抖，建议过几分钟再跑；现在也能硬跑，失败的会自动补下。")
+        else:
+            say("  少数对象暂时取不到，先跑，失败的会自动补下。")
+    else:
+        say("预检：抽查 %d 个对象，全部可取" % total)
     stop = threading.Event()
     spinner = start_progress(stop) if INTERACTIVE else None
     tmpdir = tempfile.mkdtemp(prefix="asr-stage-")
     failed = []
+    failed_items = []
     with ThreadPoolExecutor(max_workers=wide) as pool_exec:
         futures = {pool_exec.submit(worker, zstd, staging, tmpdir, item, hosts_ok, wide): item
                    for item in need}
         for future in as_completed(futures):
             if future.result() == "fail":
-                failed.append(futures[future]["path"])
+                failed_items.append(futures[future])
+    if failed_items:
+        if not INTERACTIVE:
+            say("")
+            say("%d 个文件第一轮没下来，改成单流逐个补下（最多 5 分钟）" % len(failed_items))
+        left = retry_failed(zstd, staging, tmpdir, failed_items, hosts_ok)
+        failed = [item["path"] for item in left]
     stop.set()
     if spinner:
         spinner.join(timeout=1.0)
@@ -977,14 +1113,28 @@ def main():
     say("完成 %d/%d 个，用时 %.1f 分钟，平均 %.2f MB/s" % (
         COUNTER["files"], COUNTER["len"], elapsed / 60,
         COUNTER["bytes"] / 1048576 / max(elapsed, 1)))
+    with TRACK["lock"]:
+        shaky = [(host.replace("https://", "").replace("/update", ""), cell)
+                 for host, cell in HOST_HEALTH.items() if cell["bad"]]
+    if shaky:
+        say("源状态：" + " · ".join(
+            "%s 成功 %d / 失败 %d" % (name, cell["ok"], cell["bad"])
+            for name, cell in sorted(shaky, key=lambda pair: -pair[1]["bad"])))
     if failed:
-        say("失败 %d 个，启动器会自动补：%s" % (len(failed), ", ".join(failed[:5])))
+        say("失败 %d 个（第一轮并发失败的文件已用单流逐个补过，仍未成功）：" % len(failed))
+        for path in failed[:8]:
+            say("  %s" % path)
+        if len(failed) > 8:
+            say("  ... 还有 %d 个" % (len(failed) - 8))
         with TRACK["lock"]:
-            reasons = sorted({x.get("error", "") for x in TRACK["items"].values()
-                              if x["state"] == "fail" and x.get("error")})
-        if reasons:
-            say("失败原因：%s" % " / ".join(reasons[:3]))
-        say("网络不稳时重跑一次即可继续补，已完成的不会重下。")
+            tally = {}
+            for item in TRACK["items"].values():
+                if item["state"] == "fail":
+                    key = (item.get("error") or "未知原因").strip()
+                    tally[key] = tally.get(key, 0) + 1
+        for text, count in sorted(tally.items(), key=lambda pair: -pair[1])[:3]:
+            say("  原因 %d 个：%s" % (count, text))
+        say("过一会儿重跑一次即可接着补，已完成的不会重下。")
     shutil.rmtree(tmpdir, ignore_errors=True)
     return done(game, args, len(failed))
 

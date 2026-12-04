@@ -14,6 +14,17 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 
 全程只写 `.azs\staging`，不碰 `UserData`、`WTF`、`Interface`，也不改游戏本体文件。最终文件哈希由启动器自己校验。
 
+## 失败与重试
+
+服务端会间歇性抽风（官方启动器自己的 `update-error.log` 里就有 `dl1`–`dl3` 返回 530、`dl` 返回 `unexpected end of file` 的记录），版本刚发布时对象也可能还没传完。本工具的对策：
+
+- 开跑前抽查 12 个对象，取不到就先提示“服务端多半在发布或抖”，不用等几十个文件报错才发现
+- 单个对象重试 6 次，退避带随机抖动；分片失败会自动回落到整文件单流
+- 某条线路开始返回 530/429 时，正在下的分片自动切到健康源，跑完打印“源状态：成功 N / 失败 M”
+- 第一轮并发失败的文件，收尾时改成单流逐个再补一遍（最多 5 分钟）
+- 解压后再做一次 blake3 复核，和清单不一致就判失败重下，不会把坏包留在 staging
+- 失败原因写进面板和日志（404 / 530 / 429 / 超时 / 网页冒充文件 / 解压不符 / 哈希不符），不再是一行空白
+
 ## 下载进度
 
 下载时屏幕底部有一块实时刷新的区域：
@@ -70,7 +81,7 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 - 本机实测长期只有 `dl.azreborn.com` 可用；`dl1`–`dl3` 会解析但常返回 530 或连接被重置，工具会跳过它们，等它们恢复后自动启用
 - 速度上限取决于本地到 Cloudflare 的线路，实测 8–9 MB/s 已是并发上限附近
 - 下载中断后重跑即可，已完成的文件不会重复下载
-- 线路抖动时重试 4 次、退避 2/4/8 秒；分段下载失败会自动回落到整文件单流下载
+- 线路抖动时重试 6 次、退避带随机抖动；分段下载失败会自动回落到整文件单流下载
 
 ## 许可
 
@@ -93,6 +104,17 @@ The official launcher downloads updates through a single connection, one file at
 5. Decompress with zstd, verify size, atomically write into `.azs\staging`
 
 Only `.azs\staging` is written. `UserData`, `WTF`, `Interface` and game files are never touched. Final hash verification is left to the launcher.
+
+## Failures and retries
+
+The CDN is intermittently flaky — the official launcher's own `update-error.log` records `dl1`–`dl3` answering 530 and `dl` returning `unexpected end of file`. Right after a release, some objects may also not be uploaded yet. This tool handles that by:
+
+- Sampling 12 objects before the run and warning early when the server is mid-release
+- Retrying each object 6 times with jittered backoff; a failed ranged transfer falls back to a whole-file single stream
+- Moving chunks off a host as soon as it starts answering 530/429, then printing `host status: ok N / fail M` at the end
+- Re-downloading first-round failures serially, one at a time, for up to 5 minutes
+- Verifying blake3 after decompression so a corrupt object never stays in staging
+- Recording the real reason (404 / 530 / 429 / timeout / HTML instead of data / size mismatch / hash mismatch) in the panel and the log
 
 ## Progress display
 
