@@ -27,8 +27,10 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 ```
 
 - 首行：已完成/待下载总数、总速度、剩余大小、预计剩余时间
+- 下载完、正在解压校验的文件也计入已完成，行尾显示“解压校验中”
 - 每行一个文件：名称、百分比、该文件当前速度、已下/总大小
-- 在跑的最多显示 10 个（按剩余量排），最近完成的保留 4 个标 100%
+- 在跑的最多显示 8 个（按剩余量排），校验中 3 个，最近完成的 3 个标 100%
+- 下载顺序按体积从小到大，小文件先落地，计数几秒内就开始动
 - 待下载清单：50 个以内全部打印；超过 50 个列最大的 20 个，完整清单写入 `待下载清单.txt`
 - 通过管道或 `--pipe` 运行时自动退回逐条日志
 
@@ -104,7 +106,7 @@ A live block is redrawn at the bottom of the console while downloading:
 在跑 3 个文件  ·  队列 12  ·  失败 0
 ```
 
-The header shows completed/total files, aggregate speed, remaining size and ETA. Each row shows file name, percent, per-file speed and downloaded/total size. Up to 10 in-flight files plus the 4 most recent completions are shown. The pending list is printed in full up to 50 files; beyond that the 20 largest are printed and the full list is written to `待下载清单.txt`. When output is piped or `--pipe` is used, plain log lines are printed instead.
+The header shows completed/total files, aggregate speed, remaining size and ETA. Files that finished downloading and are still being decompressed count as completed and are marked `解压校验中`. Each row shows file name, percent, per-file speed and downloaded/total size. Up to 8 in-flight files, 3 verifying files and the 3 most recent completions are shown. Files are fetched smallest first, so the counter starts moving within seconds. The pending list is printed in full up to 50 files; beyond that the 20 largest are printed and the full list is written to `待下载清单.txt`. When output is piped or `--pipe` is used, plain log lines are printed instead.
 
 ## Download
 Grab `ASR更新加速器.exe` (Windows x64, single file) from [Releases](https://github.com/leonlincc/ASR-Updater/releases/latest) and run it.
@@ -142,6 +144,7 @@ The decoder (zstandard) is built in; no external zstd.exe is needed.
 ## License
 
 MIT. Unofficial tool. It only prefetches official update content and redistributes no game files.
+
 
 
 

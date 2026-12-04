@@ -15,7 +15,7 @@ try:
 except Exception:
     zstandard = None
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
 HOSTS = [
@@ -33,7 +33,8 @@ PRINT_LOCK = threading.Lock()
 SEM = threading.Semaphore(16)
 COUNTER = {"bytes": 0, "files": 0, "total": 0, "len": 0, "start": time.time()}
 ERRORS = {"last": ""}
-TRACK = {"lock": threading.Lock(), "items": {}, "height": 0, "fail": 0}
+TRACK = {"lock": threading.Lock(), "items": {}, "height": 0, "fail": 0,
+         "g": {"bytes": 0, "time": time.time(), "rate": 0.0}}
 BLOCK = {"height": 0}
 INTERACTIVE = False
 
@@ -109,23 +110,35 @@ def render_progress():
                 item["rate"] = (item["done"] - item["last_done"]) / span
                 item["last_done"] = item["done"]
                 item["last"] = now
+        moved = sum(x["done"] for x in items)
+        gauge = TRACK["g"]
+        span = now - gauge["time"]
+        if span >= 0.4:
+            gauge["rate"] = (moved - gauge["bytes"]) / span
+            gauge["bytes"] = moved
+            gauge["time"] = now
+    total_rate = gauge["rate"]
     done_items = [x for x in items if x["state"] == "done"]
+    post_items = [x for x in items if x["state"] == "post"]
     run_items = [x for x in items if x["state"] == "run"]
     fail_items = [x for x in items if x["state"] == "fail"]
     done_bytes = sum(x["done"] for x in items)
     total_bytes = sum(x["size"] for x in items)
-    speed = sum(x["rate"] for x in run_items)
-    queue = len(items) - len(done_items) - len(run_items) - len(fail_items)
+    speed = max(sum(x["rate"] for x in run_items), total_rate)
+    queue = len(items) - len(done_items) - len(post_items) - len(run_items) - len(fail_items)
     header = "待下载文件 %d/%d   总速度 %.2f MB/s   剩余 %s   %s" % (
-        len(done_items), len(items), speed / 1048576,
+        len(done_items) + len(post_items), len(items), speed / 1048576,
         human(max(total_bytes - done_bytes, 0)),
         fmt_eta((total_bytes - done_bytes) / speed if speed > 0.3 else 0))
     cols = max(90, shutil.get_terminal_size((110, 30)).columns)
-    for item in sorted(run_items, key=lambda x: -(x["size"] - x["done"]))[:10]:
+    for item in sorted(run_items, key=lambda x: -(x["size"] - x["done"]))[:8]:
         rows.append(item_row(item, cols))
-    for item in sorted(done_items, key=lambda x: -x.get("finish", 0))[:4]:
+    for item in sorted(post_items, key=lambda x: -x["size"])[:3]:
         rows.append(item_row(item, cols))
-    footer = "在跑 %d 个文件  ·  队列 %d  ·  失败 %d" % (len(run_items), queue, len(fail_items))
+    for item in sorted(done_items, key=lambda x: -x.get("finish", 0))[:3]:
+        rows.append(item_row(item, cols))
+    footer = "在跑 %d 个文件  ·  校验中 %d  ·  队列 %d  ·  失败 %d" % (
+        len(run_items), len(post_items), queue, len(fail_items))
     block = [header] + rows + [footer]
     with PRINT_LOCK:
         out = sys.stdout
@@ -144,9 +157,14 @@ def item_row(item, cols):
     keep = max(cols - 42, 24)
     if len(name) > keep:
         name = "..." + name[len(name) - keep + 3:]
-    pct = 100.0 if item["state"] == "done" else min(99.0, item["done"] * 100.0 / max(item["size"], 1))
+    pct = 100.0 if item["state"] in ("done", "post") else min(
+        99.0, item["done"] * 100.0 / max(item["size"], 1))
+    if item["state"] == "post":
+        return "  %-*s %6.1f%%  解压校验中  %s/%s" % (
+            keep, name, pct, human(item["done"]), human(item["size"]))
+    speed = 0.0 if item["state"] == "done" else item["rate"]
     return "  %-*s %6.1f%%  %6.2f MB/s  %s/%s" % (
-        keep, name, pct, item["rate"] / 1048576, human(item["done"]), human(item["size"]))
+        keep, name, pct, speed / 1048576, human(item["done"]), human(item["size"]))
 
 
 def start_progress(stop):
@@ -173,6 +191,7 @@ def clear_progress():
 def prepare_track(need):
     with TRACK["lock"]:
         TRACK["items"] = {}
+        TRACK["g"] = {"bytes": 0, "time": time.time(), "rate": 0.0}
         for item in need:
             TRACK["items"][item["hash"]] = {
                 "path": item["path"], "size": item["size"], "done": 0,
@@ -544,6 +563,7 @@ def worker(zstd, staging, tmpdir, entry, hosts, width):
             if not INTERACTIVE:
                 say("  下载失败 %s  (%s)" % (entry["path"], ERRORS["last"]))
             return "fail"
+        track_state(digest, "post")
         if not decode(zstd, compressed, raw, size):
             track_state(digest, "fail")
             track_error(digest, "解压或大小校验失败")
@@ -805,7 +825,7 @@ def main():
         wide, len(hosts_ok), "（分片轮流取）" if len(hosts_ok) > 1 else ""))
     COUNTER["start"] = time.time()
 
-    need.sort(key=lambda x: -x["size"])
+    need.sort(key=lambda x: x["size"])
     prepare_track(need)
     INTERACTIVE = sys.stdout.isatty() and not args.pipe
     if INTERACTIVE:
@@ -850,6 +870,10 @@ if __name__ == "__main__":
         say("")
         say("已中断，已下好的部分保留在 staging 里。")
         sys.exit(130)
+
+
+
+
 
 
 
