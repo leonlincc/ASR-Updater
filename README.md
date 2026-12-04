@@ -6,10 +6,10 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 
 ## 原理
 
-1. 读官方清单 `https://dl.azreborn.com/update/manifest.json`
-2. 比对本地文件与清单，算出还缺哪些对象
+1. 读官方清单 `https://dl.azreborn.com/update/manifest.json`（四个源并行请求，最多 3 秒，带实时读数）
+2. 比对本地文件与清单，算出还缺哪些对象；内容相同的文件按哈希只下一次
 3. 探测所有下载源（`dl`、`dl1`、`dl2`、`dl3`），按实测速度排序，能用的全部保留，按速度轮流取
-4. 按当前网络实测结果自动选并发数；单个对象按 Range 切成多段并行下载
+4. 四个源同时测单流，总窗口 2 秒；按档位定并发后再做 1.5 秒并发验证；单个对象按 Range 切成多段并行下载
 5. zstd 解压并校验解压后大小与清单一致，再原子写入 `.azs\staging`
 
 全程只写 `.azs\staging`，不碰 `UserData`、`WTF`、`Interface`，也不改游戏本体文件。最终文件哈希由启动器自己校验。
@@ -40,6 +40,8 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 1. 完全关闭 `AzerothSurvivorsLauncher.exe`
 2. 双击 `ASR更新加速器.exe`
 3. 等它跑完，按回车会自动打开启动器，点更新即可（通常几十秒装完）
+
+跑完会打印完成数、用时、平均速度、失败原因，再给一段“下一步建议”，窗口不会自己关掉；按回车才会打开启动器，最后一次回车才关闭窗口。用 `--no-launch` 只看建议、不启动。
 
 解码器内置在程序里（zstandard），单个 exe 直接运行，不再需要 zstd.exe。
 
@@ -82,10 +84,10 @@ The official launcher downloads updates through a single connection, one file at
 
 ## How it works
 
-1. Read `https://dl.azreborn.com/update/manifest.json`
-2. Diff against local files to find missing objects
-3. Probe every download host (`dl`, `dl1`, `dl2`, `dl3`), rank by measured speed, keep all working hosts and rotate chunks across them
-4. Tune the connection count from measured throughput; large objects are split into ranged chunks
+1. Read `https://dl.azreborn.com/update/manifest.json`, probing the four hosts in parallel for at most 3s with live counters
+2. Diff against local files to find missing objects; entries sharing a hash are fetched once
+3. Rank the working hosts by measured single-stream speed, keep all of them and rotate chunks across them
+4. Race all hosts for 2s at once, pick the connection count by tier, confirm with a 1.5s concurrency check; large objects are split into ranged chunks
 5. Decompress with zstd, verify size, atomically write into `.azs\staging`
 
 Only `.azs\staging` is written. `UserData`, `WTF`, `Interface` and game files are never touched. Final hash verification is left to the launcher.
@@ -113,6 +115,8 @@ Grab `ASR更新加速器.exe` (Windows x64, single file) from [Releases](https:/
 2. Run `ASR更新加速器.exe`
 3. When it finishes, press Enter to launch the launcher and start the update
 
+When the download ends it prints the completed count, elapsed time, average speed and any failure reasons, followed by next-step suggestions. The window never closes on its own: Enter opens the launcher, and a final Enter closes the window. `--no-launch` prints the suggestions without starting anything.
+
 The decoder (zstandard) is built in; no external zstd.exe is needed.
 
 ## Options
@@ -138,6 +142,7 @@ The decoder (zstandard) is built in; no external zstd.exe is needed.
 ## License
 
 MIT. Unofficial tool. It only prefetches official update content and redistributes no game files.
+
 
 
 

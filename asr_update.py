@@ -8,9 +8,14 @@ import tempfile
 import threading
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait as futures_wait
 
-VERSION = "1.1.0"
+try:
+    import zstandard
+except Exception:
+    zstandard = None
+
+VERSION = "1.2.0"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
 HOSTS = [
@@ -22,6 +27,8 @@ HOSTS = [
 SEG_MIN = 2 * 1024 * 1024
 SEG_PIECE = 1024 * 1024
 MAX_WORKERS = 24
+RACE_BYTES = 128 * 1024
+PROBE_TIMEOUT = 2
 PRINT_LOCK = threading.Lock()
 SEM = threading.Semaphore(16)
 COUNTER = {"bytes": 0, "files": 0, "total": 0, "len": 0, "start": time.time()}
@@ -305,32 +312,117 @@ def candidates(args):
     return picked
 
 
-def bench(host, sample_url, size=1048576):
-    tmp = tempfile.mkdtemp(prefix="asr-bench-")
-    path = os.path.join(tmp, "probe.bin")
+def tick(text):
+    if not sys.stdout.isatty():
+        return
+    with PRINT_LOCK:
+        sys.stdout.write("\r\x1b[K" + text)
+        sys.stdout.flush()
+
+
+def tick_clear():
+    if not sys.stdout.isatty():
+        return
+    with PRINT_LOCK:
+        sys.stdout.write("\r\x1b[K")
+        sys.stdout.flush()
+
+
+def probe_manifests(hosts, timeout):
+    found = {}
+    guard = threading.Lock()
+
+    def task(name):
+        data = load_manifest(name, timeout=timeout)
+        if data:
+            with guard:
+                found[name] = data
+
+    pool = ThreadPoolExecutor(max_workers=max(1, len(hosts)))
+    jobs = [pool.submit(task, name) for name in hosts]
     started = time.time()
-    ok = get(sample_url, path, (0, size - 1), retries=1, timeout=20)
-    elapsed = time.time() - started
-    try:
-        moved = os.path.getsize(path)
-    except OSError:
-        moved = 0
+    while time.time() - started < timeout:
+        futures_wait(jobs, timeout=0.2)
+        if all(job.done() for job in jobs):
+            break
+        with guard:
+            hits = len(found)
+        tick("  探测中 %.1fs/%ds   已响应 %d/%d" % (
+            time.time() - started, timeout, hits, len(hosts)))
+    futures_wait(jobs, timeout=0.5)
+    pool.shutdown(wait=False, cancel_futures=True)
+    tick_clear()
+    with guard:
+        return [(name, found[name]) for name in hosts if name in found]
+
+
+def probe_streams(targets, deadline):
+    meters = {}
+    guard = threading.Lock()
+    tmp = tempfile.mkdtemp(prefix="asr-probe-")
+
+    def task(index, name, url, size):
+        path = os.path.join(tmp, "s%d.bin" % index)
+        meter = {"bytes": 0, "size": 0, "speed": 0.0, "elapsed": 0.001}
+        with guard:
+            meters[name] = meter
+        span = (0, size - 1) if size and size > 0 else None
+
+        def count(read):
+            if read > 0:
+                with guard:
+                    meter["bytes"] += read
+
+        started = time.time()
+        get(url, path, span, 1, max(1, int(deadline)), count)
+        meter["elapsed"] = max(time.time() - started, 0.001)
+        try:
+            meter["size"] = os.path.getsize(path)
+        except OSError:
+            meter["size"] = 0
+        meter["speed"] = meter["size"] / meter["elapsed"]
+
+    pool = ThreadPoolExecutor(max_workers=max(1, len(targets)))
+    jobs = [pool.submit(task, index, name, url, size)
+            for index, (name, url, size) in enumerate(targets)]
+    started = time.time()
+    while time.time() - started < deadline:
+        futures_wait(jobs, timeout=0.2)
+        if all(job.done() for job in jobs):
+            break
+        with guard:
+            moved = sum(item["bytes"] for item in meters.values())
+        tick("  测速中 %.1fs/%ds   已收 %s" % (time.time() - started, deadline, human(moved)))
+    futures_wait(jobs, timeout=1)
+    pool.shutdown(wait=False, cancel_futures=True)
+    tick_clear()
     shutil.rmtree(tmp, ignore_errors=True)
-    if not ok or moved <= 0 or elapsed <= 0:
-        return 0.0
-    return moved / elapsed
+    with guard:
+        return dict(meters)
 
 
-def race_workers(sample_url, ranges):
+def race_workers(sample_url, ranges, limit=2):
     tmp = tempfile.mkdtemp(prefix="asr-race-")
     started = time.time()
-    jobs = []
-    with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-        for index, span in enumerate(ranges):
-            dest = os.path.join(tmp, "p%d.bin" % index)
-            jobs.append(pool.submit(get, sample_url, dest, span, 1, 15))
-        all(job.result() for job in jobs)
-    elapsed = time.time() - started
+    pool = ThreadPoolExecutor(max_workers=len(ranges))
+    jobs = [pool.submit(get, sample_url, os.path.join(tmp, "p%d.bin" % index),
+                        span, 1, limit)
+            for index, span in enumerate(ranges)]
+    while time.time() - started < limit:
+        futures_wait(jobs, timeout=0.2)
+        if all(job.done() for job in jobs):
+            break
+        moved = 0
+        for name in os.listdir(tmp):
+            try:
+                moved += os.path.getsize(os.path.join(tmp, name))
+            except OSError:
+                pass
+        tick("  并发测试 %.1fs/%ds   已收 %s" % (time.time() - started, limit, human(moved)))
+    futures_wait(jobs, timeout=0.5)
+    pool.shutdown(wait=False, cancel_futures=True)
+    tick_clear()
+    elapsed = max(time.time() - started, 0.001)
     moved = 0
     for name in os.listdir(tmp):
         try:
@@ -338,23 +430,16 @@ def race_workers(sample_url, ranges):
         except OSError:
             pass
     shutil.rmtree(tmp, ignore_errors=True)
-    if elapsed <= 0:
-        return 0.0
     return moved / elapsed
 
 
-def tune_workers(host, sample_url):
-    best_n, best_speed = 1, bench(host, sample_url)
-    for width in (4, 8, 16, MAX_WORKERS):
-        step = 1048576
-        ranges = []
-        for index in range(width):
-            start = index * step
-            ranges.append((start, start + step - 1))
-        speed = race_workers(sample_url, ranges)
-        if speed > best_speed * 1.05:
-            best_n, best_speed = width, speed
-    return best_n, best_speed
+def pick_width(base):
+    mb = base / 1048576
+    if mb >= 4.0:
+        return 8
+    if mb >= 1.0:
+        return 12
+    return 16
 
 
 def split_ranges(total, parts):
@@ -421,6 +506,16 @@ def fetch_entry(entry, hosts, width, tmpdir, on_read=None):
 
 
 def decode(zstd, compressed, raw, size):
+    if zstandard is not None:
+        try:
+            with open(compressed, "rb") as src, open(raw, "wb") as out:
+                zstandard.ZstdDecompressor().copy_stream(src, out)
+            if os.path.getsize(raw) == size:
+                return True
+        except Exception:
+            pass
+    if not zstd:
+        return False
     check = subprocess.run([zstd, "-t", compressed], capture_output=True)
     if check.returncode != 0:
         return False
@@ -495,40 +590,56 @@ def self_test(zstd, manifest, hosts):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def done(game, args):
+def done(game, args, rest=0):
     exe = os.path.join(game, "AzerothSurvivorsLauncher.exe")
-    if args.dry_run or args.no_launch:
-        return 0
     say("")
-    say("预下载完成，启动器会直接使用这些文件。")
+    say("-" * 60)
+    if rest:
+        say("还有 %d 个文件没下完，启动器会自己补，也可以重跑本工具接着补。" % rest)
+    else:
+        say("预下载完成，启动器会直接采用 staging 里的文件，只做校验和安装。")
+    say("")
+    say("下一步建议：")
+    say("  1. 打开 AzerothSurvivorsLauncher.exe，点“更新”")
+    say("  2. 启动器不再下载，直接从校验开始，通常几十秒装完")
+    say("  3. 装完点“开始游戏”进入；本窗口这时可以随手关掉")
+    say("  4. 若启动器还在下不少文件，说明清单又变了，关掉它重跑本工具")
+    if rest:
+        say("  5. 今天线路不好时，隔一会儿重跑一次，已完成的不会重下")
+    say("")
+    if args.dry_run or args.no_launch:
+        say("本次指定了%s，不自动打开启动器。" % ("--dry-run" if args.dry_run else "--no-launch"))
+        return pause(0) if not args.dry_run else 0
     if not os.path.isfile(exe):
-        say("找不到启动器，请手动打开。")
-        return 0
+        say("没找到 AzerothSurvivorsLauncher.exe，请手动到游戏目录打开。")
+        return pause(0) if not args.pipe else 0
     if args.pipe:
         try:
             subprocess.Popen([exe], cwd=game)
+            say("已打开启动器，点“更新”即可。")
         except Exception as error:
             say("启动失败：%s" % error)
         return 0
-    say("按回车打开启动器（输入 n 留在原地）")
+    say("回车 = 现在就打开启动器；输入 n = 只停在这里，我自己去开")
     try:
         answer = input().strip().lower()
     except EOFError:
         return 0
-    if answer == "n":
-        return 0
-    try:
-        subprocess.Popen([exe], cwd=game)
-    except Exception as error:
-        say("启动失败：%s" % error)
-    return 0
+    if answer != "n":
+        try:
+            subprocess.Popen([exe], cwd=game)
+            say("已打开启动器，点“更新”即可。")
+        except Exception as error:
+            say("启动失败：%s，请手动打开。" % error)
+    return pause(0)
 
 
 def pause(code):
     if "--pipe" in sys.argv:
         return code
+    say("  窗口不会自己关，按回车关闭 ...")
     try:
-        input("\n按回车退出 ...")
+        input()
     except EOFError:
         pass
     return code
@@ -570,21 +681,26 @@ def main():
     os.makedirs(staging, exist_ok=True)
 
     zstd = find_zstd()
-    if not zstd:
-        say("缺少 zstd.exe，请与本程序放在同一目录。")
+    if not zstd and zstandard is None:
+        say("缺少 zstd 解码组件（zstd.exe 或 zstandard 模块），请与本程序放在同一目录。")
         return pause(1)
 
     pool = candidates(args)
     say("")
-    say("探测下载源 ...")
-    manifests = []
+    say("探测下载源（%d 个并行，最多 %d 秒）" % (len(pool), PROBE_TIMEOUT + 1))
+    manifests = probe_manifests(pool, PROBE_TIMEOUT + 1)
     for host in pool:
-        data = load_manifest(host, timeout=8)
+        data = next((item[1] for item in manifests if item[0] == host), None)
         if data:
-            manifests.append((host, data))
             say("  %-38s 可用  版本 %s" % (host, data["version"]))
         else:
             say("  %-38s 不可用" % host)
+    if not manifests:
+        say("  并行探测没拿到清单，再单独重试主源一次 ...")
+        data = load_manifest(pool[0], timeout=10)
+        if data:
+            manifests = [(pool[0], data)]
+            say("  %-38s 可用  版本 %s" % (pool[0], data["version"]))
     if not manifests:
         say("所有下载源都不可用，稍后再试。")
         return pause(1)
@@ -607,6 +723,15 @@ def main():
             continue
         need.append(item)
 
+    seen = set()
+    unique = []
+    for item in need:
+        if item["hash"] in seen:
+            continue
+        seen.add(item["hash"])
+        unique.append(item)
+    need = unique
+
     total = sum(item["size"] for item in need)
     COUNTER["total"] = total
     COUNTER["len"] = len(need)
@@ -622,28 +747,57 @@ def main():
         return 0
 
     say("")
-    biggest = max(manifest["files"], key=lambda f: f["size"])
-    tail = "objects/%s/%s" % (biggest["hash"][:2], biggest["hash"])
+    probe = None
+    for item in manifest["files"]:
+        if 3 * 1024 * 1024 <= item["size"] <= 9 * 1024 * 1024:
+            probe = item
+            break
+    if probe is None:
+        probe = min(manifest["files"], key=lambda f: abs(f["size"] - 4 * 1024 * 1024))
+    tail = "objects/%s/%s" % (probe["hash"][:2], probe["hash"])
     hosts_ok = [item[0] for item in manifests]
-    if total < 33554432 or args.workers > 0:
+    began = time.time()
+    if total < 33554432:
         width = args.workers if args.workers > 0 else 8
         say("小批量更新，跳过测速，固定 %d 并发。" % width)
+    elif args.workers > 0:
+        width = args.workers
+        say("按 --workers 指定，跳过测速，固定 %d 并发。" % width)
     else:
-        say("测速选路 ...")
-        ranked = []
-        for name in hosts_ok:
-            speed = bench(name, "%s/%s" % (name, tail))
-            if speed > 0:
-                ranked.append((speed, name))
-                say("  %-38s %.2f MB/s" % (name, speed / 1048576))
+        say("测速选路：%d 个源同时测，总共 %.0f 秒，边测边报数" % (len(hosts_ok), PROBE_TIMEOUT))
+        meters = probe_streams([(name, "%s/%s" % (name, tail), probe["size"])
+                                for name in hosts_ok], PROBE_TIMEOUT)
+        ranked = [(item["speed"], name) for name, item in meters.items() if item["speed"] > 0]
         ranked.sort(reverse=True)
+        for speed, name in ranked:
+            say("  %-38s %.2f MB/s" % (name, speed / 1048576))
+        for name in hosts_ok:
+            if name not in [item[1] for item in ranked]:
+                say("  %-38s 没出数，保留备用" % name)
+        known = [name for _, name in ranked]
+        hosts_ok = known + [name for name in hosts_ok if name not in known]
         if ranked:
-            hosts_ok = [name for _, name in ranked]
-            width, speed = tune_workers(hosts_ok[0], "%s/%s" % (hosts_ok[0], tail))
-            say("  并发测试：%d 条连接最优，实测 %.2f MB/s" % (width, speed / 1048576))
+            base = ranked[0][0]
+            width = pick_width(base)
+            say("  最快 %s 单流 %.2f MB/s，初选 %d 并发" % (
+                hosts_ok[0].replace("https://", ""), base / 1048576, width))
+            if probe["size"] >= width * RACE_BYTES:
+                ranges = [(index * RACE_BYTES, index * RACE_BYTES + RACE_BYTES - 1)
+                          for index in range(width)]
+                speed = race_workers("%s/%s" % (hosts_ok[0], tail), ranges, limit=1.5)
+                if speed > 0:
+                    say("  %d 并发 %.2f MB/s" % (width, speed / 1048576))
+                    if base > 0 and speed < base * 0.8:
+                        width = max(4, width // 2)
+                        say("  并发反而更慢，降到 %d" % width)
+                else:
+                    say("  并发样本没回来（线路在抖），按 %d 并发直接开跑" % width)
+            else:
+                say("  样本太小，跳过并发测试")
         else:
             width = 8
-            say("测速失败，退回默认源。")
+            say("  测速没出数（线路在抖），先按 8 并发开跑，源全部保留")
+        say("  选路用时 %.1f 秒" % (time.time() - began))
     wide = max(1, min(MAX_WORKERS, width))
     SEM = threading.Semaphore(wide)
     say("")
@@ -686,7 +840,7 @@ def main():
             say("失败原因：%s" % " / ".join(reasons[:3]))
         say("网络不稳时重跑一次即可继续补，已完成的不会重下。")
     shutil.rmtree(tmpdir, ignore_errors=True)
-    return done(game, args)
+    return done(game, args, len(failed))
 
 
 if __name__ == "__main__":
@@ -696,6 +850,9 @@ if __name__ == "__main__":
         say("")
         say("已中断，已下好的部分保留在 staging 里。")
         sys.exit(130)
+
+
+
 
 
 
