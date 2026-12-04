@@ -15,7 +15,7 @@ try:
 except Exception:
     zstandard = None
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
 HOSTS = [
@@ -544,6 +544,67 @@ def decode(zstd, compressed, raw, size):
     return os.path.getsize(raw) == size
 
 
+def replace_into(raw, dest):
+    last = None
+    for attempt in range(8):
+        try:
+            os.replace(raw, dest)
+            return True, ""
+        except OSError as error:
+            last = error
+            time.sleep(0.4)
+            if attempt >= 2:
+                try:
+                    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+                        os.remove(dest)
+                except OSError:
+                    pass
+    return False, "%s" % last
+
+
+def busy_pid(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+    except Exception:
+        return 0
+    try:
+        out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
+                             capture_output=True)
+        return pid if str(pid).encode() in out.stdout else 0
+    except Exception:
+        return 0
+
+
+def take_instance(folder):
+    lock = os.path.join(folder, "updater.lock")
+    for attempt in range(2):
+        try:
+            with open(lock, "x", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
+            return lock, True
+        except FileExistsError:
+            if attempt == 0 and not busy_pid(lock):
+                try:
+                    os.remove(lock)
+                except OSError:
+                    pass
+                continue
+            return lock, False
+        except OSError:
+            return None, True
+    return lock, False
+
+
+def drop_instance(lock):
+    if not lock:
+        return
+    try:
+        os.remove(lock)
+    except OSError:
+        pass
+
+
 def worker(zstd, staging, tmpdir, entry, hosts, width):
     digest = entry["hash"]
     size = entry["size"]
@@ -570,7 +631,13 @@ def worker(zstd, staging, tmpdir, entry, hosts, width):
             if not INTERACTIVE:
                 say("  解压校验失败 %s" % entry["path"])
             return "fail"
-        os.replace(raw, dest)
+        ok, why = replace_into(raw, dest)
+        if not ok:
+            track_state(digest, "fail")
+            track_error(digest, "写入 staging 失败，另一个更新器可能正在跑：%s" % why)
+            if not INTERACTIVE:
+                say("  写入失败 %s  (%s)" % (entry["path"], why))
+            return "fail"
         track_state(digest, "done")
         COUNTER["bytes"] += size
         COUNTER["files"] += 1
@@ -699,6 +766,15 @@ def main():
 
     staging = os.path.join(game, ".azs", "staging")
     os.makedirs(staging, exist_ok=True)
+
+    lock, free = take_instance(os.path.join(game, ".azs"))
+    if not free:
+        say("")
+        say("已经有一个更新器在跑。两个一起跑会互抢带宽，还会抢写 staging 导致报错。")
+        say("等那个窗口跑完再来；确实要强制再来一份，先把那个窗口关掉。")
+        return pause(1)
+    import atexit
+    atexit.register(drop_instance, lock)
 
     zstd = find_zstd()
     if not zstd and zstandard is None:
@@ -863,6 +939,39 @@ def main():
     return done(game, args, len(failed))
 
 
+def fatal(text):
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    paths = []
+    try:
+        base = os.path.dirname(os.path.abspath(sys.argv[0] if getattr(sys, "frozen", False) else __file__))
+        paths.append(os.path.join(base, "错误日志.txt"))
+    except Exception:
+        pass
+    paths.append(os.path.join(tempfile.gettempdir(), "ASR更新加速器-错误日志.txt"))
+    body = "[%s] v%s\n%s\n" % (stamp, VERSION, text)
+    for path in paths:
+        try:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(body)
+            wrote = path
+            break
+        except Exception:
+            wrote = None
+    say("")
+    say("出错了，详细信息已写入：%s" % (wrote or "（写入失败）"))
+    say(text.strip().splitlines()[-1] if text.strip() else "未知错误")
+    say("")
+    say("下一步建议：")
+    say("  1. 把 错误日志.txt 发给作者，能直接定位")
+    say("  2. 先照旧用 AzerothSurvivorsLauncher.exe 更新，不影响游戏")
+    say("  3. 重跑一次有时就能过（网络或杀软偶发拦截）")
+    if INTERACTIVE:
+        try:
+            input("按回车关闭 ...")
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
     try:
         sys.exit(main())
@@ -870,6 +979,14 @@ if __name__ == "__main__":
         say("")
         say("已中断，已下好的部分保留在 staging 里。")
         sys.exit(130)
+    except SystemExit:
+        raise
+    except BaseException:
+        import traceback
+        fatal(traceback.format_exc())
+        sys.exit(1)
+
+
 
 
 
