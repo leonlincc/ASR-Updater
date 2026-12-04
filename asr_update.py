@@ -15,7 +15,12 @@ try:
 except Exception:
     zstandard = None
 
-VERSION = "1.2.2"
+try:
+    import blake3 as _blake3
+except Exception:
+    _blake3 = None
+
+VERSION = "1.2.3"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
 HOSTS = [
@@ -37,11 +42,47 @@ TRACK = {"lock": threading.Lock(), "items": {}, "height": 0, "fail": 0,
          "g": {"bytes": 0, "time": time.time(), "rate": 0.0}}
 BLOCK = {"height": 0}
 INTERACTIVE = False
+HASH = {"cache": {}}
 
 
 def say(text):
     with PRINT_LOCK:
         print(text, flush=True)
+
+
+def digest_of(path, size):
+    key = (path, size)
+    cached = HASH["cache"].get(key)
+    if cached is not None:
+        return cached
+    if _blake3 is None:
+        return None
+    try:
+        hasher = _blake3.blake3()
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                hasher.update(block)
+        value = hasher.hexdigest()
+    except OSError:
+        return None
+    HASH["cache"][key] = value
+    return value
+
+
+def satisfied(path, item):
+    if not os.path.exists(path) or os.path.getsize(path) != item["size"]:
+        return False
+    got = digest_of(path, item["size"])
+    return True if got is None else got == item["hash"]
+
+
+def installed_hashes(game):
+    try:
+        with open(os.path.join(game, ".azs", "installed.json"), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return {entry["path"]: entry["hash"] for entry in data.get("files", [])}
+    except Exception:
+        return {}
 
 
 def human(count):
@@ -808,15 +849,24 @@ def main():
 
     need = []
     have = staged = 0
+    installed = installed_hashes(game)
     for item in manifest["files"]:
+        if installed.get(item["path"]) == item["hash"]:
+            have += 1
+            continue
         local = os.path.join(game, item["path"].replace("/", os.sep))
-        if os.path.exists(local) and os.path.getsize(local) == item["size"]:
+        if satisfied(local, item):
             have += 1
             continue
         cached = os.path.join(staging, item["hash"])
-        if os.path.exists(cached) and os.path.getsize(cached) == item["size"]:
+        if satisfied(cached, item):
             staged += 1
             continue
+        if os.path.exists(cached):
+            try:
+                os.remove(cached)
+            except OSError:
+                pass
         need.append(item)
 
     seen = set()
@@ -985,6 +1035,7 @@ if __name__ == "__main__":
         import traceback
         fatal(traceback.format_exc())
         sys.exit(1)
+
 
 
 
