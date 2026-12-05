@@ -49,7 +49,7 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 - 通过管道或 `--pipe` 运行时自动退回逐条日志
 
 ## 下载
-到 [Releases](https://github.com/leonlincc/ASR-Updater/releases/latest) 下载 `ASR更新加速器.exe`（Windows 64 位单文件），双击即可运行。
+到 [Releases](https://github.com/leonlincc/ASR-Updater/releases/latest) 下载 `ASR-Updater-v1.3.0-win64.exe`（即 ASR更新加速器，Windows 64 位单文件），双击即可运行。
 
 ## 用法
 
@@ -158,7 +158,7 @@ A live block is redrawn at the bottom of the console while downloading:
 The header shows completed/total files, aggregate speed, remaining size and ETA. Files that finished downloading and are still being decompressed count as completed and are marked `解压校验中`. Each row shows file name, percent, per-file speed and downloaded/total size. Up to 8 in-flight files, 3 verifying files and the 3 most recent completions are shown. Files are fetched smallest first, so the counter starts moving within seconds. The pending list is printed in full up to 50 files; beyond that the 20 largest are printed and the full list is written to `待下载清单.txt`. When output is piped or `--pipe` is used, plain log lines are printed instead.
 
 ## Download
-Grab `ASR更新加速器.exe` (Windows x64, single file) from [Releases](https://github.com/leonlincc/ASR-Updater/releases/latest) and run it.
+Grab `ASR-Updater-v1.3.0-win64.exe` (ASR Updater, Windows x64, single file) from [Releases](https://github.com/leonlincc/ASR-Updater/releases/latest) and run it.
 
 ## Usage
 
