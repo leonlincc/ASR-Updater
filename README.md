@@ -6,13 +6,15 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 
 ## 原理
 
-1. 读官方清单 `https://dl.azreborn.com/update/manifest.json`（四个源并行请求，最多 3 秒，带实时读数）
-2. 比对本地文件与清单，算出还缺哪些对象；内容相同的文件按哈希只下一次
+1. 读官方清单 `https://dl.azreborn.com/update/manifest.json`（四个源并行请求，最多 3 秒，带实时读数），并单独拉一份 pack 索引 `/update/packs.json`
+2. 比对本地文件与清单，算出还缺哪些对象；内容相同的文件按哈希只下一次。pack 索引里默认启用、或已被 `WTF/Config.wtf` 的 cvar 打开的包也一并预下载
 3. 探测所有下载源（`dl`、`dl1`、`dl2`、`dl3`），按实测速度排序，能用的全部保留，按速度轮流取
 4. 四个源同时测单流，总窗口 2 秒；按档位定并发后再做 1.5 秒并发验证；单个对象按 Range 切成多段并行下载
 5. zstd 解压并校验解压后大小与清单一致，再原子写入 `.azs\staging`
 
-全程只写 `.azs\staging`，不碰 `UserData`、`WTF`、`Interface`，也不改游戏本体文件。最终文件哈希由启动器自己校验。
+启动器除了 `manifest.json` 还有一套独立的 pack 体系（`hd` / `spellfx` / `hdcreatures` 等）。这些包不在 `manifest.files` 里，但对象同样位于 `objects/<hash>`、同样是 zstd 流、解压后 blake3 等于索引里的 hash，也落在同一个 `.azs\staging`。只读 manifest 会漏掉整个 pack 体系，启动器最后仍会单流慢慢补下。
+
+全程只写 `.azs\staging` 和同盘的临时工作目录；只**读** `WTF/Config.wtf` 判断可选包开关，不写 `UserData`、`WTF`、`Interface`，也不改游戏本体文件。最终文件哈希与 pack 索引签名由启动器自己校验。
 
 ## 失败与重试
 
@@ -24,6 +26,7 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 - 第一轮并发失败的文件，收尾时改成单流逐个再补一遍（最多 5 分钟）
 - 解压后再做一次 blake3 复核，和清单不一致就判失败重下，不会把坏包留在 staging
 - 失败原因写进面板和日志（404 / 530 / 429 / 超时 / 网页冒充文件 / 解压不符 / 哈希不符），不再是一行空白
+- pack 索引取不到时只跳过可选包，不影响 manifest 更新；启动器会自己补下
 
 ## 下载进度
 
@@ -39,7 +42,7 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 
 - 首行：已完成/待下载总数、总速度、剩余大小、预计剩余时间
 - 下载完、正在解压校验的文件也计入已完成，行尾显示“解压校验中”
-- 每行一个文件：名称、百分比、该文件当前速度、已下/总大小
+- 每行一个文件：名称、百分比、该文件当前速度、已下/总大小；`[pack]` 开头的是 pack 索引里的可选包
 - 在跑的最多显示 8 个（按剩余量排），校验中 3 个，最近完成的 3 个标 100%
 - 下载顺序按体积从小到大，小文件先落地，计数几秒内就开始动
 - 待下载清单：50 个以内全部打印；超过 50 个列最大的 20 个，完整清单写入 `待下载清单.txt`
@@ -91,7 +94,8 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 - 本机实测长期只有 `dl.azreborn.com` 可用；`dl1`–`dl3` 会解析但常返回 530 或连接被重置，工具会跳过它们，等它们恢复后自动启用
 - 速度上限取决于本地到 Cloudflare 的线路，实测 8–9 MB/s 已是并发上限附近
 - 下载中断后重跑即可，已完成的文件不会重复下载
-- 线路抖动时重试 6 次、退避带随机抖动；分段下载失败会自动回落到整文件单流下载
+- 可选包（`hd` 约 804MB、`hdcreatures` 约 260MB 等）只在 `WTF/Config.wtf` 里对应 cvar 打开时才预下载；默认只处理索引里 `default_on` 的包
+- pack 索引由启动器签名校验并单独维护，工具只读索引内容；最终装哪些包仍由启动器决定
 - 分段请求 45 秒无数据就断开重来，避免一条半死连接把整个文件拖住
 
 ## 许可
@@ -108,13 +112,15 @@ The official launcher downloads updates through a single connection, one file at
 
 ## How it works
 
-1. Read `https://dl.azreborn.com/update/manifest.json`, probing the four hosts in parallel for at most 3s with live counters
-2. Diff against local files to find missing objects; entries sharing a hash are fetched once
+1. Read `https://dl.azreborn.com/update/manifest.json` (four hosts probed in parallel, 3s max) plus the separate `/update/packs.json` pack index
+2. Diff against local files to find missing objects; entries sharing a hash are fetched once. Packs that are `default_on` or enabled via a cvar in `WTF/Config.wtf` are prefetched too
 3. Rank the working hosts by measured single-stream speed, keep all of them and rotate chunks across them
 4. Race all hosts for 2s at once, pick the connection count by tier, confirm with a 1.5s concurrency check; large objects are split into ranged chunks
 5. Decompress with zstd, verify size, atomically write into `.azs\staging`
 
-Only `.azs\staging` is written. `UserData`, `WTF`, `Interface` and game files are never touched. Final hash verification is left to the launcher.
+The launcher maintains a separate pack index (`/update/packs.json`) for optional packs such as `hd`, `spellfx` and `hdcreatures`. Those packs are absent from `manifest.files`, but their objects live under the same `objects/<hash>` path, are zstd streams whose decompressed blake3 equals the indexed hash, and land in the same `.azs\staging`. Reading only the manifest leaves the whole pack system out, so the launcher ends up downloading them slowly on its own.
+
+Only `.azs\staging` and a temporary directory on the same drive are written. `WTF/Config.wtf` is read (never written) to check optional-pack cvars; `UserData`, `WTF`, `Interface` and game files are not modified. Final hash and pack-index signature verification is left to the launcher.
 
 ## Failures and retries
 
@@ -183,6 +189,7 @@ The decoder (zstandard) is built in; no external zstd.exe is needed.
 - Throughput is bounded by the route to Cloudflare; 8–9 MB/s is close to the practical ceiling here
 - Re-running after an interruption resumes without re-downloading completed objects
 - Four retries with 2/4/8s backoff; a failed ranged download falls back to a single-stream fetch
+- Optional packs (`hd` ~804 MB, `hdcreatures` ~260 MB, ...) are prefetched only when their cvar is enabled in `WTF/Config.wtf`; otherwise only `default_on` packs such as `spellfx` are handled. The pack index is signed and owned by the launcher; this tool only reads it
 
 ## License
 

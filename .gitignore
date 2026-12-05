@@ -4,3 +4,5 @@ build/
 dist/
 *.spec
 *.log
+错误日志*.txt
+待下载清单.txt

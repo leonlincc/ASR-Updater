@@ -24,7 +24,7 @@ try:
 except Exception:
     _blake3 = None
 
-VERSION = "1.2.5"
+VERSION = "1.3.0"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
 HOSTS = [
@@ -42,6 +42,8 @@ PRINT_LOCK = threading.Lock()
 SEM = threading.Semaphore(16)
 COUNTER = {"bytes": 0, "files": 0, "total": 0, "len": 0, "start": time.time()}
 COUNTER_LOCK = threading.Lock()
+# 错误原因按「线程」隔离：原版用一个全局变量，24 个线程并发写会互相串台，
+# 于是 A 文件的失败会显示成 B 文件的原因。
 LOCAL = threading.local()
 TRACK = {"lock": threading.Lock(), "items": {}, "height": 0, "fail": 0,
          "g": {"bytes": 0, "time": time.time(), "rate": 0.0}}
@@ -51,13 +53,17 @@ HASH = {"cache": {}}
 HOST_HEALTH = {}
 FAILURES = {"lock": threading.Lock(), "path": "", "count": 0}
 
+
 def set_error(text):
     LOCAL.error = str(text)
+
 
 def last_error():
     return getattr(LOCAL, "error", "")
 
+
 def record_failure(path, reason):
+    """把完整失败原因落盘：终端面板再窄也不会丢信息。"""
     with FAILURES["lock"]:
         target = FAILURES["path"]
         if not target:
@@ -71,19 +77,28 @@ def record_failure(path, reason):
         except OSError:
             pass
 
+
 def bump_counter(size):
     with COUNTER_LOCK:
         COUNTER["bytes"] += size
         COUNTER["files"] += 1
         return COUNTER["files"]
 
+
 def char_width(ch):
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
 
 def display_width(text):
     return sum(char_width(ch) for ch in text)
 
+
 def fit_lines(text, cols):
+    """按终端「显示宽度」折行，中文算 2 列。
+
+    原版用 len() 按字符数截断，中文一行会被终端自动换行，
+    ANSI 光标上移的行数却还按 1 行算，于是进度块花屏、末尾内容被吞掉。
+    """
     lines = []
     for para in str(text).split("\n"):
         if not para:
@@ -100,7 +115,9 @@ def fit_lines(text, cols):
         lines.append(cur)
     return lines
 
+
 def clip_width(text, limit):
+    """按显示宽度裁切（用于文件名列），不足补空格保持对齐。"""
     if display_width(text) <= limit:
         return text
     out, width = [], 0
@@ -113,7 +130,9 @@ def clip_width(text, limit):
     out.append("…")
     return "".join(out)
 
+
 def tail_width(text, limit):
+    """按显示宽度保留字符串尾部（长路径显示后半段更有用）。"""
     out, width = [], 0
     for ch in reversed(text):
         wide = char_width(ch)
@@ -123,19 +142,24 @@ def tail_width(text, limit):
         width += wide
     return "".join(reversed(out))
 
+
 def say(text):
     with PRINT_LOCK:
+        # 进度面板正在占着屏幕时，先把它清掉再打印，否则下一帧重绘会把
+        # 刚打印的错误行用「光标上移」覆盖掉 —— 这也是报错显示不全的原因之一。
         if INTERACTIVE and BLOCK["height"]:
             sys.stdout.write("\x1b[%dA\x1b[J" % BLOCK["height"])
             sys.stdout.flush()
             BLOCK["height"] = 0
         print(text, flush=True)
 
+
 def host_key(url):
     for host in HOSTS:
         if url.startswith(host):
             return host
     return url.split("/update/")[0]
+
 
 def note_host(url, ok):
     key = host_key(url)
@@ -147,9 +171,11 @@ def note_host(url, ok):
         else:
             cell["bad"] += 1
 
+
 def best_url(pool):
     with TRACK["lock"]:
         return min(pool, key=lambda url: HOST_HEALTH.get(host_key(url), {"bad": 0})["bad"])
+
 
 def digest_of(path, size):
     key = (path, size)
@@ -169,11 +195,17 @@ def digest_of(path, size):
     HASH["cache"][key] = value
     return value
 
+
 def satisfied(path, item):
     if not os.path.exists(path) or os.path.getsize(path) != item["size"]:
         return False
     got = digest_of(path, item["size"])
-    return True if got is None else got == item["hash"]
+    if got is None:
+        # 没有 blake3 时普通文件仍按大小判定（沿用旧行为）；pack 不这么赌，
+        # 同大小但换过版本的情况太常见，宁可重新预下载一次。
+        return item.get("kind") != "pack"
+    return got == item["hash"]
+
 
 def installed_hashes(game):
     try:
@@ -182,6 +214,7 @@ def installed_hashes(game):
         return {entry["path"]: entry["hash"] for entry in data.get("files", [])}
     except Exception:
         return {}
+
 
 def human(count):
     if count >= 1024 * 1024 * 1024:
@@ -192,6 +225,7 @@ def human(count):
         return "%.0fK" % (count / 1024.0)
     return "%dB" % count
 
+
 def fmt_eta(seconds):
     if seconds <= 0:
         return "预计 --:--"
@@ -199,17 +233,20 @@ def fmt_eta(seconds):
         return "预计 %d:%02d:%02d" % (seconds // 3600, (seconds % 3600) // 60, seconds % 60)
     return "预计 %d:%02d" % (seconds // 60, seconds % 60)
 
+
 def track_bump(digest, count):
     with TRACK["lock"]:
         item = TRACK["items"].get(digest)
         if item is not None:
             item["done"] += count
 
+
 def track_error(digest, text):
     with TRACK["lock"]:
         item = TRACK["items"].get(digest)
         if item is not None:
             item["error"] = text
+
 
 def track_state(digest, state):
     with TRACK["lock"]:
@@ -219,6 +256,7 @@ def track_state(digest, state):
             if state == "done":
                 item["done"] = item["size"]
                 item["finish"] = time.time()
+
 
 def ansi_on():
     try:
@@ -231,6 +269,7 @@ def ansi_on():
         return True
     except Exception:
         return False
+
 
 def render_progress():
     rows, header, footer = [], "", ""
@@ -263,6 +302,7 @@ def render_progress():
         len(done_items) + len(post_items), len(items), speed / 1048576,
         human(max(total_bytes - done_bytes, 0)),
         fmt_eta((total_bytes - done_bytes) / speed if speed > 0.3 else 0))
+    # 留 2 列余量，别让输出刚好顶到边界触发终端自动换行。
     cols = max(40, shutil.get_terminal_size((110, 30)).columns - 2)
     for item in sorted(run_items, key=lambda x: -(x["size"] - x["done"]))[:8]:
         rows.append(item_row(item, cols))
@@ -279,7 +319,7 @@ def render_progress():
             key = " ".join((item.get("error") or "未知原因").split())
             counts[key] = counts.get(key, 0) + 1
         top = sorted(counts.items(), key=lambda pair: -pair[1])[:3]
-        block.append("失败原因（完整原文另存到 失败明细.txt）：")
+        block.append("失败原因（完整原文，另存到 失败明细.txt）：")
         for text, count in top:
             prefix = "  ×%-3d " % count
             room = max(cols - display_width(prefix), 24)
@@ -289,6 +329,8 @@ def render_progress():
                 block.append(" " * display_width(prefix) + extra)
             if len(wrapped) > 3:
                 block.append(" " * display_width(prefix) + "…（余下见 失败明细.txt）")
+    # 每一行先按显示宽度折好，行数才和 ANSI 光标上移量一致；
+    # 中文算 2 列，不再出现进度块错位、末尾报错被吞掉的情况。
     block = [line for raw in block for line in fit_lines(raw, cols)]
     with PRINT_LOCK:
         out = sys.stdout
@@ -300,6 +342,7 @@ def render_progress():
             out.write("\x1b[J")
         out.flush()
         BLOCK["height"] = len(block)
+
 
 def item_row(item, cols):
     name = item["path"]
@@ -316,6 +359,7 @@ def item_row(item, cols):
     return "  %s %6.1f%%  %6.2f MB/s  %s/%s" % (
         field, pct, speed / 1048576, human(item["done"]), human(item["size"]))
 
+
 def start_progress(stop):
     def loop():
         while not stop.is_set():
@@ -328,6 +372,7 @@ def start_progress(stop):
     thread.start()
     return thread
 
+
 def clear_progress():
     with PRINT_LOCK:
         if BLOCK["height"]:
@@ -335,41 +380,46 @@ def clear_progress():
             sys.stdout.flush()
             BLOCK["height"] = 0
 
+
 def prepare_track(need):
     with TRACK["lock"]:
         TRACK["items"] = {}
         TRACK["g"] = {"bytes": 0, "time": time.time(), "rate": 0.0}
         for item in need:
             TRACK["items"][item["hash"]] = {
-                "path": item["path"], "size": item["size"], "done": 0,
+                "path": display_path(item), "size": item["size"], "done": 0,
                 "state": "queue", "last": time.time(), "last_done": 0,
                 "rate": 0.0, "finish": 0.0, "error": "",
             }
+
 
 def show_pending(need):
     total = sum(item["size"] for item in need)
     if len(need) <= 50:
         say("待下载清单（%d 个，共 %s）：" % (len(need), human(total)))
         for item in need:
-            say("  %9s  %s" % (human(item["size"]), item["path"]))
+            say("  %9s  %s" % (human(item["size"]), display_path(item)))
         return
     say("待下载清单：%d 个，共 %s，下面只列最大的 20 个，完整清单写入 待下载清单.txt" % (
         len(need), human(total)))
     for item in sorted(need, key=lambda x: -x["size"])[:20]:
-        say("  %9s  %s" % (human(item["size"]), item["path"]))
+        say("  %9s  %s" % (human(item["size"]), display_path(item)))
     path = os.path.join(app_dir(), "待下载清单.txt")
     try:
         with open(path, "w", encoding="utf-8") as handle:
             for item in sorted(need, key=lambda x: -x["size"]):
-                handle.write("%12d  %s\n" % (item["size"], item["path"]))
+                handle.write("%12d  %s\n" % (item["size"], display_path(item)))
         say("完整清单：%s" % path)
     except Exception as error:
         say("清单写入失败：%s" % error)
+
+
 
 def app_dir():
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
+
 
 def find_game(explicit):
     if explicit:
@@ -379,6 +429,7 @@ def find_game(explicit):
         if cand and os.path.isfile(os.path.join(cand, "AzerothSurvivorsLauncher.exe")):
             return cand
     return r"D:\Games\Azeroth Survivors"
+
 
 def find_zstd():
     here = app_dir()
@@ -394,12 +445,14 @@ def find_zstd():
             return cand
     return None
 
+
 def launcher_running():
     try:
         out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True)
         return b"AzerothSurvivorsLauncher" in out.stdout
     except Exception:
         return False
+
 
 def get(url, dest, rng=None, retries=3, timeout=90, on_read=None, pool=None, errbox=None):
     for attempt in range(retries):
@@ -434,6 +487,7 @@ def get(url, dest, rng=None, retries=3, timeout=90, on_read=None, pool=None, err
             note_host(target, False)
             message = "%s: %s" % (type(error).__name__, error)
             set_error(message)
+            # get() 常跑在分片子线程里，线程内变量带不回 worker，用 errbox 交接。
             if errbox is not None:
                 errbox.setdefault("errors", []).append(message)
             if on_read and written:
@@ -442,6 +496,7 @@ def get(url, dest, rng=None, retries=3, timeout=90, on_read=None, pool=None, err
                 return False
             time.sleep(min(1 + attempt + random.random(), 6.0))
     return False
+
 
 def object_length(url):
     try:
@@ -454,6 +509,7 @@ def object_length(url):
         return 0
     return 0
 
+
 def load_manifest(host, timeout=10):
     try:
         req = urllib.request.Request(host + "/manifest.json", headers={"User-Agent": UA})
@@ -461,6 +517,106 @@ def load_manifest(host, timeout=10):
             return json.load(resp)
     except Exception:
         return None
+
+
+# ===== 可选包（packs）=====
+# 启动器除了 manifest.json，还会拉一份独立的 /update/packs.json（带 .sig 签名）。
+# 里面的 pack 不在 manifest 的 files 列表里，但对象同样放在 objects/<hash[:2]>/<hash>，
+# 同样是 zstd 流、解压后 blake3 等于 hash，也落在同一个 .azs/staging。
+# 只读 manifest 就会漏掉整个 pack 体系：启动器最后仍会单流慢慢下 spellfx.MPQ。
+
+
+def load_pack_index(host, timeout=5):
+    try:
+        req = urllib.request.Request(host + "/packs.json", headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.load(resp)
+        if isinstance(data, dict) and isinstance(data.get("packs"), list):
+            return data["packs"]
+    except Exception:
+        return None
+    return None
+
+
+def probe_pack_index(hosts, timeout=5):
+    """并行问所有可用源，第一份结构正常的索引回来就走（索引本身由启动器验签）。"""
+    found = {}
+    guard = threading.Lock()
+
+    def first_hit():
+        with guard:
+            for name in hosts:
+                if name in found:
+                    return found[name], name
+        return None
+
+    def task(name):
+        packs = load_pack_index(name, timeout=timeout)
+        if packs is not None:
+            with guard:
+                found[name] = packs
+
+    pool = ThreadPoolExecutor(max_workers=max(1, len(hosts)))
+    jobs = [pool.submit(task, name) for name in hosts]
+    started = time.time()
+    while time.time() - started < timeout:
+        futures_wait(jobs, timeout=0.2)
+        hit = first_hit()
+        if hit:
+            pool.shutdown(wait=False, cancel_futures=True)
+            return hit
+        if all(job.done() for job in jobs):
+            break
+    futures_wait(jobs, timeout=0.5)
+    pool.shutdown(wait=False, cancel_futures=True)
+    return first_hit() or ([], None)
+
+
+def cvar_enabled(game, cvar):
+    """可选包由 WTF/Config.wtf 里的 SET <cvar> "1" 打开。"""
+    if not cvar:
+        return False
+    roots = [os.path.join(game, "WTF", "Config.wtf")]
+    account = os.path.join(game, "WTF", "Account")
+    if os.path.isdir(account):
+        for base, _, names in os.walk(account):
+            if "Config.wtf" in names:
+                roots.append(os.path.join(base, "Config.wtf"))
+    enabled = False
+    for path in roots[:40]:
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) < 3 or parts[0].upper() != "SET":
+                        continue
+                    if parts[1].lower() == cvar.lower():
+                        enabled = parts[2].strip('"').lower() in ("1", "true", "on")
+        except OSError:
+            continue
+    return enabled
+
+
+def pack_entries(packs, game):
+    """把「启动器会自动安装」的 pack 转成和 manifest 条目同构的下载项。"""
+    items = []
+    for pack in packs:
+        name = pack.get("name")
+        digest = pack.get("hash")
+        size = pack.get("size")
+        if not (name and isinstance(digest, str) and len(digest) >= 8
+                and isinstance(size, int) and size > 0):
+            continue
+        if not (bool(pack.get("default_on")) or cvar_enabled(game, pack.get("cvar"))):
+            continue
+        items.append({"path": "Data/packs/%s.MPQ" % name, "size": size,
+                      "hash": digest, "kind": "pack", "name": name})
+    return items
+
+
+def display_path(item):
+    return ("[pack] " + item["path"]) if item.get("kind") == "pack" else item["path"]
+
 
 def candidates(args):
     picked = []
@@ -477,6 +633,7 @@ def candidates(args):
             picked.append(host)
     return picked
 
+
 def tick(text):
     if not sys.stdout.isatty():
         return
@@ -484,12 +641,14 @@ def tick(text):
         sys.stdout.write("\r\x1b[K" + text)
         sys.stdout.flush()
 
+
 def tick_clear():
     if not sys.stdout.isatty():
         return
     with PRINT_LOCK:
         sys.stdout.write("\r\x1b[K")
         sys.stdout.flush()
+
 
 def probe_manifests(hosts, timeout):
     found = {}
@@ -517,6 +676,7 @@ def probe_manifests(hosts, timeout):
     tick_clear()
     with guard:
         return [(name, found[name]) for name in hosts if name in found]
+
 
 def probe_streams(targets, deadline):
     meters = {}
@@ -562,6 +722,7 @@ def probe_streams(targets, deadline):
     with guard:
         return dict(meters)
 
+
 def race_workers(sample_url, ranges, limit=2):
     tmp = tempfile.mkdtemp(prefix="asr-race-")
     started = time.time()
@@ -593,6 +754,7 @@ def race_workers(sample_url, ranges, limit=2):
     shutil.rmtree(tmp, ignore_errors=True)
     return moved / elapsed
 
+
 def pick_width(base):
     mb = base / 1048576
     if mb >= 4.0:
@@ -600,6 +762,7 @@ def pick_width(base):
     if mb >= 1.0:
         return 12
     return 16
+
 
 def split_ranges(total, parts):
     step = total // parts + 1
@@ -611,6 +774,7 @@ def split_ranges(total, parts):
             break
         spans.append((start, end))
     return spans
+
 
 def fetch_entry(entry, hosts, width, tmpdir, on_read=None, single=False, errbox=None):
     digest = entry["hash"]
@@ -639,7 +803,7 @@ def fetch_entry(entry, hosts, width, tmpdir, on_read=None, single=False, errbox=
             pool = [urls[(index + offset) % len(urls)] for offset in range(len(urls))]
             parts.append((pool, dest, span))
         with ThreadPoolExecutor(max_workers=len(parts)) as pool_exec:
-            jobs = [pool_exec.submit(get, pool[0], dest, span, 6, 45, sink, pool, errbox)
+            jobs = [pool_exec.submit(get, pool[0], dest, span, 6, 120, sink, pool, errbox)
                     for pool, dest, span in parts]
             done = all(job.result() for job in jobs)
         if done:
@@ -664,9 +828,10 @@ def fetch_entry(entry, hosts, width, tmpdir, on_read=None, single=False, errbox=
                 pass
         if counted[0]:
             sink(-counted[0])
-    if get(urls[0], compressed, None, 6, 90, sink, pool=urls, errbox=errbox):
+    if get(urls[0], compressed, None, 6, 120, sink, pool=urls, errbox=errbox):
         return True
     return False
+
 
 def decode(zstd, compressed, raw, size):
     try:
@@ -708,7 +873,9 @@ def decode(zstd, compressed, raw, size):
         return False
     return True
 
+
 def explain_os_error(error):
+    """把 Windows 错误码翻成人话，并把完整原文一并带上。"""
     if error is None:
         return "未知写入错误"
     win = getattr(error, "winerror", None)
@@ -727,7 +894,17 @@ def explain_os_error(error):
     hint = hints.get(code, "写入失败")
     return "%s [WinError %s] %s" % (hint, code if code is not None else "?", error)
 
+
 def replace_into(raw, dest):
+    """把解压好的 raw 原子地放进 staging。
+
+    原版把 raw 放在系统临时目录（C:），staging 在 D:，直接 os.replace
+    会必定抛 [WinError 17]「系统无法将文件移到不同的磁盘驱动器」，
+    截图里 30 个文件全军覆没就是这么来的。
+    这里优先同盘原子改名；万一仍然跨盘，就先复制到目标目录下的 .part，
+    再在目标目录内改名（同目录 os.replace 永远合法且原子）。
+    绝不再删除已经落地的 dest —— 原版重试时会把它删掉。
+    """
     dest_dir = os.path.dirname(dest)
     last = None
     for attempt in range(6):
@@ -739,11 +916,11 @@ def replace_into(raw, dest):
             last = error
             code = getattr(error, "winerror", None) or getattr(error, "errno", None)
             if code in (17, 18, errno.EXDEV):
-                part = dest + ".tmpwb.part"
+                part = dest + ".tmp.part"
                 try:
                     with open(raw, "rb") as src, open(part, "wb") as out:
                         shutil.copyfileobj(src, out, 1048576)
-                    os.replace(part, dest)
+                    os.replace(part, dest)  # 同目录，绝不会再跨盘
                     try:
                         os.remove(raw)
                     except OSError:
@@ -759,10 +936,12 @@ def replace_into(raw, dest):
             time.sleep(min(0.3 * (attempt + 1), 1.5))
     return False, explain_os_error(last)
 
+
 def own_process_name():
     if getattr(sys, "frozen", False):
         return os.path.basename(sys.executable).lower()
     return "python.exe"
+
 
 def busy_pid(path):
     try:
@@ -772,7 +951,7 @@ def busy_pid(path):
             info = json.loads(raw)
             pid, name = int(info["pid"]), str(info.get("name", ""))
         except Exception:
-            pid, name = int(raw), ""
+            pid, name = int(raw), ""  # 兼容旧版只写一个数字的锁
     except Exception:
         return 0
     try:
@@ -783,12 +962,15 @@ def busy_pid(path):
         if not line:
             return 0
         lower = line.lower()
+        # 只看本工具的进程。上次异常退出留下的旧锁里那个 PID 可能已被别的
+        # 程序复用，原版会误报「已经有一个更新器在跑」，让工具根本起不来。
         if ("asr" in lower or "python" in lower or
                 (name and name.lower() in lower)):
             return pid
         return 0
     except Exception:
         return 0
+
 
 def take_instance(folder):
     lock = os.path.join(folder, "updater.lock")
@@ -811,6 +993,7 @@ def take_instance(folder):
             return None, True
     return lock, False
 
+
 def drop_instance(lock):
     if not lock:
         return
@@ -819,27 +1002,19 @@ def drop_instance(lock):
     except OSError:
         pass
 
-def preflight(need, hosts, sample=12, timeout=6):
+
+def preflight(need, hosts, sample=12, timeout=3):
     picks = random.sample(need, min(sample, len(need)))
     host = hosts[0]
 
     def one(entry):
         url = "%s/objects/%s/%s" % (host, entry["hash"][:2], entry["hash"])
-        for _ in range(2):
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": UA, "Range": "bytes=0-0"})
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    if resp.status in (200, 206):
-                        return True
-            except urllib.error.HTTPError as error:
-                if error.code in (429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 530):
-                    time.sleep(0.5)
-                    continue
-                return False
-            except Exception:
-                time.sleep(0.5)
-                continue
-        return False
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Range": "bytes=0-0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status in (200, 206)
+        except Exception:
+            return False
 
     with ThreadPoolExecutor(max_workers=min(8, len(picks))) as pool:
         results = list(pool.map(one, picks))
@@ -868,6 +1043,7 @@ def retry_failed(zstd, staging, tmpdir, entries, hosts, budget=300.0):
             still.append(entry)
     return still
 
+
 def worker(zstd, staging, tmpdir, entry, hosts, width, single=False):
     digest = entry["hash"]
     size = entry["size"]
@@ -879,10 +1055,10 @@ def worker(zstd, staging, tmpdir, entry, hosts, width, single=False):
     def fail(stage, reason):
         text = ("%s：%s" % (stage, reason or "未返回具体原因")).strip()
         track_state(digest, "fail")
-        track_error(digest, text)
-        record_failure(entry["path"], text)
+        track_error(digest, text)          # 面板保留完整文本，不截断
+        record_failure(display_path(entry), text)  # 完整原因同时落盘
         if not INTERACTIVE:
-            say("  %s  %s  (%s)" % (stage, entry["path"], reason))
+            say("  %s  %s  (%s)" % (stage, display_path(entry), reason))
         return "fail"
 
     if os.path.exists(dest) and os.path.getsize(dest) == size:
@@ -904,6 +1080,7 @@ def worker(zstd, staging, tmpdir, entry, hosts, width, single=False):
                         "解压得到 %s，清单写的是 %s" % (got[:16], digest[:16]))
         ok, why = replace_into(raw, dest)
         if not ok:
+            # 不再笼统甩锅给「另一个更新器可能正在跑」，把真实错误码说清楚。
             return fail("写入 staging 失败", why)
         track_state(digest, "done")
         index = bump_counter(size)
@@ -914,7 +1091,7 @@ def worker(zstd, staging, tmpdir, entry, hosts, width, single=False):
             rate = moved / 1048576 / max(span, 1)
             pct = moved * 100 / max(total, 1)
             say("  [%3d/%3d] %5.1f%%  %5.2fMB/s  %s" % (
-                index, COUNTER["len"], pct, rate, entry["path"][:50]))
+                index, COUNTER["len"], pct, rate, display_path(entry)[:56]))
         return "ok"
     finally:
         for path in (compressed, raw):
@@ -922,6 +1099,7 @@ def worker(zstd, staging, tmpdir, entry, hosts, width, single=False):
                 os.remove(path)
             except OSError:
                 pass
+
 
 def self_test(zstd, manifest, hosts):
     biggest = max(manifest["files"], key=lambda f: f["size"])
@@ -942,6 +1120,7 @@ def self_test(zstd, manifest, hosts):
         return 1
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
 
 def done(game, args, rest=0):
     exe = os.path.join(game, "AzerothSurvivorsLauncher.exe")
@@ -986,6 +1165,7 @@ def done(game, args, rest=0):
             say("启动失败：%s，请手动打开。" % error)
     return pause(0)
 
+
 def pause(code):
     if "--pipe" in sys.argv:
         return code
@@ -995,6 +1175,7 @@ def pause(code):
     except EOFError:
         pass
     return code
+
 
 def main():
     global SEM, INTERACTIVE
@@ -1008,6 +1189,8 @@ def main():
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--pipe", action="store_true")
     args = parser.parse_args()
+    # --dry-run 和 --test 都只是看看，不该动 staging、抢锁或写日志。
+    readonly = args.dry_run or args.test
 
     say("=" * 60)
     say(" ASR 更新加速器  v%s" % VERSION)
@@ -1018,13 +1201,16 @@ def main():
     if not os.path.isdir(game):
         say("找不到游戏目录，请把本程序放进游戏文件夹里。")
         return pause(1)
-    FAILURES["path"] = os.path.join(app_dir(), "失败明细.txt")
-    try:
-        with open(FAILURES["path"], "w", encoding="utf-8") as fh:
-            fh.write("# ASR 更新加速器 v%s 失败明细  %s\n" % (
-                VERSION, time.strftime("%Y-%m-%d %H:%M:%S")))
-    except OSError:
-        FAILURES["path"] = ""
+    # 每次运行重写本次失败明细，终端面板放不下的完整原因都落在这里。
+    # --dry-run / --test 必须真正只读，连日志文件都不写。
+    if not readonly:
+        FAILURES["path"] = os.path.join(app_dir(), "失败明细.txt")
+        try:
+            with open(FAILURES["path"], "w", encoding="utf-8") as fh:
+                fh.write("# ASR 更新加速器 v%s 失败明细  %s\n" % (
+                    VERSION, time.strftime("%Y-%m-%d %H:%M:%S")))
+        except OSError:
+            FAILURES["path"] = ""
 
     while launcher_running() and not args.force:
         say("")
@@ -1036,22 +1222,26 @@ def main():
             return 0
 
     staging = os.path.join(game, ".azs", "staging")
-    os.makedirs(staging, exist_ok=True)
-    for name in os.listdir(staging):
-        if not name.endswith(".part"):
-            continue
-        try:
-            os.remove(os.path.join(staging, name))
-        except OSError:
-            pass
+    # 只在实际下载时清理 .part：启动器下载中的 pack 也是 <hash>.part，
+    # 只读模式下删掉会把它打断。
+    if not readonly:
+        os.makedirs(staging, exist_ok=True)
+        for name in os.listdir(staging):
+            if not name.endswith(".part"):
+                continue
+            try:
+                os.remove(os.path.join(staging, name))
+            except OSError:
+                pass
 
-    lock, free = take_instance(os.path.join(game, ".azs"))
+    lock, free = take_instance(os.path.join(game, ".azs")) if not readonly else (None, True)
     if not free:
         say("")
         say("已经有一个更新器在跑。两个一起跑会互抢带宽，还会抢写 staging 导致报错。")
         say("等那个窗口跑完再来；确实要强制再来一份，先把那个窗口关掉。")
         return pause(1)
-    atexit.register(drop_instance, lock)
+    if lock:
+        atexit.register(drop_instance, lock)
 
     zstd = find_zstd()
     if not zstd and zstandard is None:
@@ -1083,10 +1273,23 @@ def main():
         hosts_all = [item[0] for item in manifests]
         return self_test(zstd, manifest, hosts_all)
 
+    # 启动器还会单独拉 /update/packs.json 决定要装哪些可选包。
+    # 这些包不在 manifest.files 里；漏掉它们，启动器最后仍会单流慢慢下。
+    packs, pack_host = probe_pack_index([item[0] for item in manifests])
+    pack_items = pack_entries(packs, game) if packs else []
+    if packs:
+        say("pack 索引：%d 个包（%s），本机启用 %d 个" % (
+            len(packs), (pack_host or "").replace("https://", ""), len(pack_items)))
+        for item in pack_items:
+            say("  %-22s %9s  %s" % (
+                item["name"], human(item["size"]), item["hash"][:12]))
+    else:
+        say("pack 索引取不到，跳过（不影响 manifest 更新，启动器会自己下 pack）")
+
     need = []
     have = staged = 0
     installed = installed_hashes(game)
-    for item in manifest["files"]:
+    for item in manifest["files"] + pack_items:
         if installed.get(item["path"]) == item["hash"]:
             have += 1
             continue
@@ -1118,7 +1321,8 @@ def main():
     COUNTER["total"] = total
     COUNTER["len"] = len(need)
     say("")
-    say("线上版本 %s  共 %d 个文件" % (manifest["version"], len(manifest["files"])))
+    say("线上版本 %s  共 %d 个文件 + %d 个启用中的 pack" % (
+        manifest["version"], len(manifest["files"]), len(pack_items)))
     say("已就位 %d 个，已预下载 %d 个，待下载 %d 个（%s）" % (
         have, staged, len(need), human(total)))
 
@@ -1205,6 +1409,9 @@ def main():
     else:
         say("预检：抽查 %d 个对象，全部可取" % checked)
 
+    # ===== 核心修复：临时目录必须和 staging 在同一磁盘分区 =====
+    # 原版用系统 %TEMP%（C:）存解压后的 .raw，staging 却在 D:，
+    # os.replace 跨盘必定抛 [WinError 17]，于是 30 个文件全部「写入失败」。
     work_root = os.path.join(game, ".azs", "work")
     try:
         os.makedirs(work_root, exist_ok=True)
@@ -1265,7 +1472,7 @@ def main():
                     key = (item.get("error") or "未知原因").strip()
                     tally[key] = tally.get(key, 0) + 1
         for text, count in sorted(tally.items(), key=lambda pair: -pair[1])[:3]:
-            say("  原因 %d 个：%s" % (count, text))
+            say("  原因 %d 个：%s" % (count, text))  # 完整原因，不再截断
         if FAILURES["path"]:
             say("每个文件的完整失败原因（带时间、路径，未截断）：%s" % FAILURES["path"])
         say("过一会儿重跑一次即可接着补，已完成的不会重下。")
@@ -1276,6 +1483,7 @@ def main():
     except OSError:
         pass
     return done(game, args, len(failed))
+
 
 def fatal(text):
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -1298,7 +1506,7 @@ def fatal(text):
     say("")
     say("出错了，详细信息已写入：%s" % (wrote or "（写入失败）"))
     say("---- 完整错误信息 ----")
-    say(text.strip() or "未知错误")
+    say(text.strip() or "未知错误")  # 原版只打印最后一行，堆栈看不到
     say("----------------------")
     say("")
     say("下一步建议：")
@@ -1310,6 +1518,7 @@ def fatal(text):
             input("按回车关闭 ...")
         except Exception:
             pass
+
 
 if __name__ == "__main__":
     try:
@@ -1324,3 +1533,21 @@ if __name__ == "__main__":
         import traceback
         fatal(traceback.format_exc())
         sys.exit(1)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
