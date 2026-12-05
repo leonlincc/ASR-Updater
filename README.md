@@ -76,12 +76,23 @@ Azeroth Survivors Reborn（Azeroth Survivors）官方启动器的更新预下载
 - Windows 10 / 11，无需安装 Python
 - 需要能访问 `dl.azreborn.com`（走系统代理时自动生效，支持 `HTTP_PROXY` / `HTTPS_PROXY`）
 
+## 落盘与诊断
+
+- 临时工作目录在 `.azs\work`（和 `.azs\staging` 同盘），几百 MB 的解压文件不再写进 C: 系统临时目录；跑完自动清理
+- 写入 staging 先同盘原子改名，遇到跨盘错误码改走「复制到目标盘 + 同目录改名」；任何情况都不删已经落地的文件
+- 写入失败把 Windows 错误码翻成人话：`WinError 17` 跨盘、`32` 文件被占用、`112` 磁盘满、`5` 权限被拦
+- 失败原因按线程隔离（原先是全局一个变量，多线程并发会把 A 文件的原因显示成 B 文件的）
+- 每个文件的完整失败原因写进 `失败明细.txt`（时间 + 路径 + 原文，不截断）；`错误日志.txt` 只留程序自身崩溃的堆栈
+- 进度面板按显示宽度排版（中文算 2 列），打印日志前先清面板，不会再出现进度块错位或报错被下一帧吞掉
+- 单实例锁记录 PID + 进程名 + 版本，旧锁的 PID 被系统复用时不会误判
+
 ## 已知限制
 
 - 本机实测长期只有 `dl.azreborn.com` 可用；`dl1`–`dl3` 会解析但常返回 530 或连接被重置，工具会跳过它们，等它们恢复后自动启用
 - 速度上限取决于本地到 Cloudflare 的线路，实测 8–9 MB/s 已是并发上限附近
 - 下载中断后重跑即可，已完成的文件不会重复下载
 - 线路抖动时重试 6 次、退避带随机抖动；分段下载失败会自动回落到整文件单流下载
+- 分段请求 45 秒无数据就断开重来，避免一条半死连接把整个文件拖住
 
 ## 许可
 
@@ -115,6 +126,16 @@ The CDN is intermittently flaky — the official launcher's own `update-error.lo
 - Re-downloading first-round failures serially, one at a time, for up to 5 minutes
 - Verifying blake3 after decompression so a corrupt object never stays in staging
 - Recording the real reason (404 / 530 / 429 / timeout / HTML instead of data / size mismatch / hash mismatch) in the panel and the log
+
+## Writing and diagnostics
+
+- Work directory lives in `.azs\work`, on the same volume as `.azs\staging`, so multi-hundred-MB decompressed files never land in the system temp drive; it is removed afterwards
+- Staging writes try an atomic same-volume rename first, then fall back to copy-into-place when the OS reports a cross-volume move; an already-placed file is never deleted
+- Windows error codes are translated (`WinError 17` cross-volume, `32` in use, `112` disk full, `5` access denied)
+- Failure reasons are per-thread, so concurrent failures no longer report each other's cause
+- Full failure text goes to `失败明细.txt` (timestamp, path, untruncated reason); `错误日志.txt` keeps crash tracebacks only
+- The panel is laid out by display width (CJK counts as 2 cells) and cleared before any log line, so it no longer garbles or swallows messages
+- Ranged requests abort after 45s without data so one half-dead connection cannot stall a whole file
 
 ## Progress display
 
